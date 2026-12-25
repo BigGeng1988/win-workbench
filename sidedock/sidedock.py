@@ -12,7 +12,6 @@
   九宫格托盘、右键调小·固定·关闭、拖拽排序、滚轮、四边停靠、悬浮球、AI 守护
 """
 import ctypes, ctypes.wintypes as wt, json, os, sys, time, glob, math, threading, gc, bisect
-import ctypes, ctypes.wintypes as wt, json, os, sys, time, glob, math, threading, gc, bisect
 BASE = os.path.dirname(os.path.abspath(__file__))
 _PYLIBS = os.environ.get("SIDEDOCK_PYLIBS")
 if _PYLIBS:
@@ -1561,27 +1560,13 @@ def render_card_sprite(w, angle, k, cy, rows, n_work, reply, frame, main, hover,
         spr.alpha_composite(btn, (int(round(cx_ - r - 4)), int(round(cy_ - r - 4))))
     if w.get("pinned"):
         spr.alpha_composite(pin_img(14), (SPR_CX + 80, SPR_CY - 66))
-    # —— 开关状态标识（一律按窗口真实状态 on_desk，不看 RESTING）——
-    # 正开在桌面：卡片压一圈绿框 + 内上角绿点；已收起/最小化：整张卡片压暗 + 灰点。一眼分清哪个开着。
-    on = on_desk(w)
-    if on:
-        d = ImageDraw.Draw(spr)
-        d.line([(p[0], p[1]) for p in q] + [q[0]], fill=(48, 209, 88, 210), width=2, joint="curve")
-    else:
+    # —— 开关状态区分（只按明暗 + 下方胶囊文字，不画任何圆点/额外圆圈）——
+    # 已开在桌面的窗口：右侧卡片压暗（灰）——桌面上已经看得见了；收起待机的窗口：卡片正常亮——提醒你它在等你点开
+    if on_desk(w):
         a = spr.getchannel("A")
-        veil = Image.new("RGBA", spr.size, (14, 18, 30, 255))
-        veil.putalpha(a.point(lambda v: int(v * 0.56)))
+        veil = Image.new("RGBA", spr.size, (18, 22, 34, 255))
+        veil.putalpha(a.point(lambda v: int(v * 0.52)))
         spr = Image.alpha_composite(spr, veil)
-    vx0, vy0 = q[0]
-    dotx = vx0 + (SPR_CX - vx0) * 0.14
-    doty = vy0 + (SPR_CY - vy0) * 0.12
-    d = ImageDraw.Draw(spr)
-    rr = 8
-    d.ellipse((dotx - rr - 2, doty - rr - 2, dotx + rr + 2, doty + rr + 2), fill=(18, 22, 34, 230))
-    if on:
-        d.ellipse((dotx - rr, doty - rr, dotx + rr, doty + rr), fill=(48, 209, 88, 255), outline=(255, 255, 255, 255), width=2)
-    else:
-        d.ellipse((dotx - rr + 1, doty - rr + 1, dotx + rr - 1, doty + rr - 1), fill=(150, 155, 168, 235))
     return spr
 
 
@@ -1645,7 +1630,7 @@ def pill_img(w, rows, n_work, frame, main, k, wb, minimized):
                 im.alpha_composite(check_img(12, GREEN), (9, 6))
             d = ImageDraw.Draw(im)
             extra = "  +%d" % (len(rows) - 1) if len(rows) > 1 else ""
-            d.text((26, 5), fit(v0["title"] + extra, f, cw - 54), font=f, fill=(255, 255, 255, 245) if on_desk(w) else (210, 214, 224, 210))
+            d.text((26, 5), fit(v0["title"] + extra, f, cw - 40), font=f, fill=(255, 255, 255, 245))
         else:
             d.text((12, 5), "空闲中", font=f, fill=(255, 255, 255, 200))
         bx1, bx2, by = 10, cw - 10, ch - 5
@@ -1661,14 +1646,10 @@ def pill_img(w, rows, n_work, frame, main, k, wb, minimized):
             d.rounded_rectangle((bx1, by, bx2, by + 3), 1, fill=GREEN)
     else:
         letter, label, col = app_info(w["exe"])
+        # minimized 参数传入的是「not on_desk(w)」：True=收起待机（卡片亮），False=已开在桌面（卡片压暗）
         st = "已收起" if minimized else "已打开"
-        d.ellipse((12, 10, 20, 18), fill=(150, 155, 168, 235) if minimized else (48, 209, 88, 255))
-        d.text((25, 5), fit(label, f, cw - 88), font=f, fill=(255, 255, 255, 235) if not minimized else (210, 214, 224, 200))
-        d.text((cw - 10, 5), st, font=f, fill=(48, 209, 88, 255) if not minimized else (165, 170, 182, 235), anchor="ra")
-    if wb:
-        _d = ImageDraw.Draw(im)
-        _on = on_desk(w)
-        _d.ellipse((cw - 16, 8, cw - 6, 18), fill=(48, 209, 88, 255) if _on else (150, 155, 168, 235), outline=(255, 255, 255, 220), width=1)
+        d.text((11, 5), fit(label, f, cw - 78), font=f, fill=(255, 255, 255, 240))
+        d.text((cw - 10, 5), st, font=f, fill=(255, 255, 255, 200), anchor="ra")
     if len(PILL_CACHE) >= 120:
         for _k in list(PILL_CACHE.keys())[:40]:
             PILL_CACHE.pop(_k, None)
@@ -1797,13 +1778,9 @@ def tray_img(now):
         hv_ = sw_["hwnd"]
         main = hv_ == MAIN
         im.alpha_composite(cell_img(sw_), (rx, ry))
-        _on = on_desk(sw_)
-        if not _on:
-            im.alpha_composite(rrect(CELL_W, CELL_H, 8, fill=(14, 18, 30, 150)), (rx, ry))   # 没开在桌面：明显压暗
-        _cd = ImageDraw.Draw(im)
-        _cy = ry + CELL_H - 7
-        _cd.ellipse((rx + 2, _cy - 5, rx + 12, _cy + 5), fill=(14, 18, 30, 235))
-        _cd.ellipse((rx + 3, _cy - 4, rx + 11, _cy + 4), fill=(48, 209, 88, 255) if _on else (150, 155, 168, 235))
+        if on_desk(sw_):
+            # 已经开在桌面上的：格子里压暗（桌面上已经能看见它了）；还在小窗里待机的：保持亮
+            im.alpha_composite(rrect(CELL_W, CELL_H, 8, fill=(14, 18, 30, 130)), (rx, ry))
         im.alpha_composite(rrect(CELL_W, CELL_H, 8, fill=None, outline=ACCENT if main else (255, 255, 255, 120), width=2 if main else 1), (rx, ry))
         if sw_.get("pinned"):
             # 小钉子：左上角橙色图钉（钉在格子里，不自动弹出、不来回串）；悬停时加橙圈提示可点掉
@@ -2822,41 +2799,6 @@ def tile_minimize():
     return True
 
 
-def _tile_reflow():
-    """平铺态下少了窗口（被关掉/最小化）→ 剩下的按原顺序重新排成新网格（6→5、4→3），保持平铺态、绝不退出放大"""
-    global TILE_ORDER, TILE_RECTS, SUPPRESS, DIRTY
-    if GEO is None:
-        return False
-    order = [hv for hv in TILE_ORDER if user32.IsWindow(hv) and user32.IsWindowVisible(hv) and not user32.IsIconic(hv)]
-    if not order:
-        tile_reset()
-        DIRTY = True
-        return False
-    wins = [w for hv in order for w in WINS if w["hwnd"] == hv]
-    for hv in order:
-        if all(w["hwnd"] != hv for w in wins):
-            wins.append({"hwnd": hv, "small": False})
-    rects = _tile_grid(GEO.main_rect, len(wins))
-    SUPPRESS = time.time() + 0.5
-    new_rects = {}
-    new_order = []
-    for w, r in zip(wins, rects):
-        hv = w["hwnd"]
-        if user32.IsZoomed(hv) or user32.IsIconic(hv):
-            user32.ShowWindow(hv, 9)
-        user32.SetWindowPos(hv, 0, int(r[0]), int(r[1]), int(r[2]), int(r[3]), 0x0414)
-        RESTING.discard(hv)
-        MIN_PENDING.pop(hv, None)
-        new_rects[hv] = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
-        new_order.append(hv)
-    TILE_ORDER = new_order
-    TILE_RECTS = new_rects
-    TILE_STATE = "tile"
-    _TILE_USER_TS.clear()
-    DIRTY = True
-    return True
-
-
 def tile_restore():
     """第 3 下：把刚才收起的窗口按原位置放回来（中途关掉的跳过）"""
     global TILE_STATE, TILE_ORDER, TILE_RECTS, TILE_RAW, SUPPRESS, DIRTY
@@ -3214,21 +3156,17 @@ def tick():
     # 平铺态鼠标交互（点击放大 / 拖拽后保持位置尺寸）在主循环执行
     if _TILE_Q:
         _apply_tile_queue()
-    # 平铺态下有关掉的窗口或最小化的窗口 → 剩余窗口重排成新网格，绝不退出平铺跳满屏
+    # 平铺态下关掉某个窗口：剩下的窗口一律原地不动（不重排、不放大、不退出平铺）。
+    # 只把已经关掉的窗口从平铺名单/尺寸表里清掉，避免残留死句柄；全关光了才退出平铺回普通态。
     if TILE_STATE == "tile" and TILE_ORDER:
-        _lost = False
-        for _hv in TILE_ORDER:
-            if not user32.IsWindow(_hv) or user32.IsIconic(_hv) or not user32.IsWindowVisible(_hv):
-                _lost = True
-                break
-        if _lost and _TILE_REFLOW_AT[0] == 0.0:
-            _TILE_REFLOW_AT[0] = now + 0.25
-        elif not _lost:
-            _TILE_REFLOW_AT[0] = 0.0
-        if _TILE_REFLOW_AT[0] and now >= _TILE_REFLOW_AT[0]:
-            _TILE_REFLOW_AT[0] = 0.0
-            if TILE_STATE == "tile":
-                _tile_reflow()
+        _alive_order = [hv for hv in TILE_ORDER if user32.IsWindow(hv)]
+        if len(_alive_order) != len(TILE_ORDER):
+            TILE_ORDER[:] = _alive_order
+            for _dead in [k for k in list(TILE_RECTS.keys()) if not user32.IsWindow(k)]:
+                TILE_RECTS.pop(_dead, None)
+                _TILE_USER_TS.pop(_dead, None)
+        if not TILE_ORDER:
+            tile_reset()
     # 平铺守护：平铺态下，谁的窗口自己最大化 / 放大越界盖住别人格子（Antigravity 这类 Electron 窗口
     # 被 resize 后常自己把最大化状态复原），就拉回它自己的格子。
     # 用户手动拖窗口 / 调大小（左键按着）时不干预；往小里缩也不干预，绝不跟用户手劲对着干。
@@ -3238,15 +3176,10 @@ def tick():
         except Exception:
             _lbtn = False
         if _lbtn:
-            # 用户正按着左键：可能正在拖窗口/调大小，记录光标下平铺窗口的最近改动时间，松手后保持
+            # 用户正按着左键：一律不拉回；并刷新用户操作时间戳（松手后 1 秒内把新位置写进 TILE_RECTS）
             for _hv in list(TILE_RECTS.keys()):
-                if _hv in TILE_ORDER and user32.IsWindow(_hv) and not user32.IsIconic(_hv):
-                    _rr = wt.RECT()
-                    if user32.GetWindowRect(_hv, ctypes.byref(_rr)):
-                        _c = (_rr.left, _rr.top, _rr.right - _rr.left, _rr.bottom - _rr.top)
-                        _g = TILE_RECTS[_hv]
-                        if max(abs(_c[i] - _g[i]) for i in range(4)) > 4:
-                            _TILE_USER_TS[_hv] = now
+                if _hv in TILE_ORDER:
+                    _TILE_USER_TS[_hv] = now
         if not _lbtn:
             for _hv, _r in list(TILE_RECTS.items()):
                 if _hv not in TILE_ORDER or not user32.IsWindow(_hv) or user32.IsIconic(_hv):
@@ -3257,7 +3190,7 @@ def tick():
                 _cl, _ct = _rr.left, _rr.top
                 _cr, _cb = _rr.right, _rr.bottom
                 # 刚被用户拖过/正在拖的窗口：以用户摆的位置为准，不拉回格子
-                _recent_user = now - _TILE_USER_TS.get(_hv, 0) < 1.0
+                _recent_user = _lbtn or (now - _TILE_USER_TS.get(_hv, 0) < 1.0)
                 if _recent_user:
                     TILE_RECTS[_hv] = (_cl, _ct, _cr - _cl, _cb - _ct)
                     continue

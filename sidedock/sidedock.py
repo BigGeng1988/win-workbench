@@ -2735,6 +2735,10 @@ def tile_layout():
     global TILE_STATE, TILE_RECTS, TILE_ORDER, TILE_RAW, SUPPRESS, DIRTY, MAIN, AUTO_MAIN_HOLD, RING_OFF
     if GEO is None:
         return False
+    try:
+        refresh_windows()       # WINS 平时每 1 秒才刷一次；平铺/重排前必须先刷，否则刚开的新窗口会被漏掉
+    except Exception:
+        pass
     wins = _tileable()
     if not wins:
         return False
@@ -2756,6 +2760,7 @@ def tile_layout():
     TILE_RAW = False
     TILE_ORDER = [w["hwnd"] for w in wins]
     TILE_RECTS = {w["hwnd"]: (int(r[0]), int(r[1]), int(r[2]), int(r[3])) for w, r in zip(wins, rects)}
+    _TILE_REFLOW_AT[0] = 0.0
     MAIN = None
     AUTO_MAIN_HOLD = False
     CARD_SEL.clear()
@@ -3156,17 +3161,20 @@ def tick():
     # 平铺态鼠标交互（点击放大 / 拖拽后保持位置尺寸）在主循环执行
     if _TILE_Q:
         _apply_tile_queue()
-    # 平铺态下关掉某个窗口：剩下的窗口一律原地不动（不重排、不放大、不退出平铺）。
-    # 只把已经关掉的窗口从平铺名单/尺寸表里清掉，避免残留死句柄；全关光了才退出平铺回普通态。
-    if TILE_STATE == "tile" and TILE_ORDER:
-        _alive_order = [hv for hv in TILE_ORDER if user32.IsWindow(hv)]
-        if len(_alive_order) != len(TILE_ORDER):
-            TILE_ORDER[:] = _alive_order
-            for _dead in [k for k in list(TILE_RECTS.keys()) if not user32.IsWindow(k)]:
-                TILE_RECTS.pop(_dead, None)
-                _TILE_USER_TS.pop(_dead, None)
-        if not TILE_ORDER:
-            tile_reset()
+    # 平铺态自动重排：只要桌面上的平铺窗口集合变了（关掉/最小化了一个，或者新打开了一个窗口），
+    # 0.35 秒内按“现在的窗口数量”重新平铺一次（2 个就左右两栏、3 个就三栏…），始终保持平铺态、不放大任何窗口。
+    # 防抖：连续变动合并成一次（计时器只在变动消失后触发；变动持续存在时每帧重新顺延）。
+    if TILE_STATE == "tile":
+        _cur_members = set(w["hwnd"] for w in _tileable())
+        if _cur_members != set(TILE_ORDER):
+            # 变动刚出现时起一个 0.35 秒计时（期间持续不一致不重置计时，到点直接重排解决不一致）
+            if not _TILE_REFLOW_AT[0]:
+                _TILE_REFLOW_AT[0] = now + 0.35
+            elif now >= _TILE_REFLOW_AT[0]:
+                _TILE_REFLOW_AT[0] = 0.0
+                tile_layout()
+        else:
+            _TILE_REFLOW_AT[0] = 0.0
     # 平铺守护：平铺态下，谁的窗口自己最大化 / 放大越界盖住别人格子（Antigravity 这类 Electron 窗口
     # 被 resize 后常自己把最大化状态复原），就拉回它自己的格子。
     # 用户手动拖窗口 / 调大小（左键按着）时不干预；往小里缩也不干预，绝不跟用户手劲对着干。

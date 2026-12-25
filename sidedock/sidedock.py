@@ -3166,7 +3166,7 @@ def tick():
     # 防抖：连续变动合并成一次（计时器只在变动消失后触发；变动持续存在时每帧重新顺延）。
     if TILE_STATE == "tile":
         _cur_members = set(w["hwnd"] for w in _tileable())
-        if _cur_members != set(TILE_ORDER):
+        if _cur_members and _cur_members != set(TILE_ORDER):
             # 变动刚出现时起一个 0.35 秒计时（期间持续不一致不重置计时，到点直接重排解决不一致）
             if not _TILE_REFLOW_AT[0]:
                 _TILE_REFLOW_AT[0] = now + 0.35

@@ -2751,6 +2751,8 @@ def tile_layout():
     TILE_ORDER = [w["hwnd"] for w in wins]
     TILE_RECTS = {w["hwnd"]: (int(r[0]), int(r[1]), int(r[2]), int(r[3])) for w, r in zip(wins, rects)}
     _TILE_REFLOW_AT[0] = 0.0
+    _TILE_USER_TS.clear()     # 整理=一律回标准格子，不保留之前手动拖拽/调过的大小和位置
+    _TILE_FIX_T.clear()
     MAIN = None
     AUTO_MAIN_HOLD = False
     CARD_SEL.clear()

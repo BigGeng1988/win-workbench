@@ -25,6 +25,7 @@ JSONL_GLOB = os.environ.get("SIDEDOCK_JSONL_GLOB", "")
 FONT = r"C:\Windows\Fonts\msyh.ttc"
 FONT_B = r"C:\Windows\Fonts\msyhbd.ttc"
 AI_KEYS = ("workbuddy", "antigravity", "gemini", "aionui", "aioncore", "codex", "claude", "deepseek", "dsh", "chatgpt", "openai", "muse")
+AUTO_STASH_AI_PAGE = False   # True=AI 打开/后台冒出的文件夹、浏览器自动收进九宫格；False=当普通窗口留在桌面（可参与平铺）
 
 # ---- 台前调度规格（逐项对照 Atrium 源码 stage_paint.cpp / stage_layout.cpp / stage_merge.h / genie_mesh.h）----
 CARD_W, CARD_H, CARD_GAP = 176, 112, 36          # kStageBoxW / kStageBoxH / kStageSlotGap
@@ -871,7 +872,7 @@ def refresh_windows():
                 pass
             # AI 打开的文件夹 / 浏览器页面（后台弹出、没抢到前台）：静默收进九宫格待机（不进侧栏卡片）
             try:
-                if (not w["small"] and not user32.IsIconic(h) and h not in RESTING and MAIN != h and _is_ai_page(h)):
+                if (AUTO_STASH_AI_PAGE and not w["small"] and not user32.IsIconic(h) and h not in RESTING and MAIN != h and _is_ai_page(h)):
                     _fg = user32.GetForegroundWindow()
                     if _fg != h and ((_fg and is_ai(_fg)) or _idle_ms() > 1000):
                         w["small"] = True
@@ -2559,6 +2560,7 @@ def promote(hwnd, restore_from=None, anim=True):
                 continue
             if not user32.IsIconic(o["hwnd"]):
                 user32.SetWindowPos(o["hwnd"], wt.HWND(1), x, y, w, h, 0x0010)
+                RESTING.discard(o["hwnd"])   # 已被叠到主窗口后面（仍在桌面显示），不是“已收起”
 
 
 def main_rect():
@@ -2566,11 +2568,17 @@ def main_rect():
 
 
 def arrange_all():
+    """一键整理：当前前台窗口放大到主区，其余窗口叠到后面。
+    主窗口固定取“点之前的前台窗口”（其次非 AI 窗口），不再依赖残留的 RESTING 名单，
+    避免菜单关闭时焦点回弹、两次点击放大到不同窗口（看起来像轮流显示）。"""
     global MAIN
-    if not MAIN or not user32.IsWindow(MAIN):
-        cand = [w for w in WINS if not is_ai(w["hwnd"]) and not w["small"] and w["hwnd"] not in RESTING] or \
-               [w for w in WINS if not w["small"] and w["hwnd"] not in RESTING]
-        MAIN = cand[0]["hwnd"] if cand else None
+    if not MAIN or not user32.IsWindow(MAIN) or MAIN in RESTING:
+        tile = _tileable()
+        fg = user32.GetForegroundWindow()
+        cand = next((w for w in tile if w["hwnd"] == fg), None) \
+            or next((w for w in tile if not is_ai(w["hwnd"])), None) \
+            or (tile[0] if tile else None)
+        MAIN = cand["hwnd"] if cand else None
     if MAIN:
         promote(MAIN)
     if HIDDEN:
@@ -2579,11 +2587,30 @@ def arrange_all():
 
 # ---------------- 一键平铺（悬浮球三态循环） ----------------
 def _tileable():
-    """当前桌面上显示中的普通窗口：不含九宫格待机 / 已最小化收起 / 非窗口"""
+    """当前真正摆在桌面上的普通窗口：一律按 Windows 的真实状态判断
+    （活着 / 可见 / 没最小化 / 尺寸正常 / 没跑到屏幕外），不看 small / RESTING 这些内部标记——
+    标记会残留或滞后（比如文件夹被当成“AI 打开的”收进九宫格、或某窗口 small 了但实际还摆在桌面上），
+    按标记过滤就会出现“桌面上明明 3 个窗口，平铺只排了 2 个”的怪事。
+    只排除：九宫格钉子（UniClash 等，钉住就是要它待机不参与）。"""
     out = []
+    try:
+        vx0 = user32.GetSystemMetrics(76); vy0 = user32.GetSystemMetrics(77)
+        vw = user32.GetSystemMetrics(78); vh = user32.GetSystemMetrics(79)
+        vx1, vy1 = (vx0 + vw, vy0 + vh) if vw > 0 and vh > 0 else (0, 0, 1920, 1080)
+    except Exception:
+        vx0, vy0, vx1, vy1 = 0, 0, 1920, 1080
     for w in WINS:
         hv = w["hwnd"]
-        if w["small"] or hv in RESTING or not user32.IsWindow(hv) or user32.IsIconic(hv) or not user32.IsWindowVisible(hv):
+        if w["pinned"]:
+            continue
+        if not user32.IsWindow(hv) or user32.IsIconic(hv) or not user32.IsWindowVisible(hv):
+            continue
+        r = wt.RECT()
+        if not user32.GetWindowRect(hv, ctypes.byref(r)):
+            continue
+        if r.right - r.left < 140 or r.bottom - r.top < 90:
+            continue
+        if r.right <= vx0 - 200 or r.bottom <= vy0 - 200 or r.left >= vx1 + 200 or r.top >= vy1 + 200:
             continue
         out.append(w)
     return out
@@ -2621,7 +2648,7 @@ def tile_reset():
 
 def tile_layout():
     """第 1 下：把桌面上显示中的窗口全部平铺成等大网格（主区域，不盖停靠栏）"""
-    global TILE_STATE, TILE_RECTS, TILE_ORDER, TILE_RAW, SUPPRESS, DIRTY, MAIN, AUTO_MAIN_HOLD
+    global TILE_STATE, TILE_RECTS, TILE_ORDER, TILE_RAW, SUPPRESS, DIRTY, MAIN, AUTO_MAIN_HOLD, RING_OFF
     if GEO is None:
         return False
     wins = _tileable()
@@ -2634,6 +2661,13 @@ def tile_layout():
         if user32.IsZoomed(hv) or user32.IsIconic(hv):
             user32.ShowWindow(hv, 9)
         user32.SetWindowPos(hv, 0, int(r[0]), int(r[1]), int(r[2]), int(r[3]), 0x0414)  # SWP_NOSENDCHANGING：绕过应用最小尺寸限制，保证等大
+        RESTING.discard(hv)       # 平铺=窗口已在桌面上显示，清掉可能残留的“已收起”标记
+        MIN_PENDING.pop(hv, None)
+        if w["small"]:            # 它在桌面上露着，却还挂着“九宫格待机”的标记 → 归位成大卡片，停靠栏状态和桌面一致
+            w["small"] = False
+            POS.pop(hv, None)
+            RING_OFF = 0
+            sync_geo()
     TILE_STATE = "tile"
     TILE_RAW = False
     TILE_ORDER = [w["hwnd"] for w in wins]
@@ -3748,7 +3782,11 @@ def _is_ai_folder(hwnd, prev_fg):
     """这个刚冒出来的文件夹 / 浏览器窗口是不是 AI 打开的：
     · 前一个前台窗口是 AI 进程（WorkBuddy / Antigravity / Gemini / AionUI / Codex / DSH…）；或
     · 最近 1 秒没有任何键鼠输入，它却自己冒出来抢前台（人不可能刚点了它）
-    已经在系统里的窗口（从卡片/任务栏还原的）不算。"""
+    已经在系统里的窗口（从卡片/任务栏还原的）不算。
+    2026-12-25 起默认关闭：大耕反馈“文件夹被藏起来了、平铺没它”。用户在 AI 对话里点路径打开文件夹，
+    前一个前台窗口当然也是 AI → 这个判定会把人手动打开的文件夹也收走。想恢复自动收纳把 AUTO_STASH_AI_PAGE 改 True。"""
+    if not AUTO_STASH_AI_PAGE:
+        return False
     try:
         if hwnd in RESTING:
             return False
@@ -3956,11 +3994,13 @@ def on_foreground(hook, event, hwnd, idobj, idchild, thread, t):
         if now < SUPPRESS:
             return
         if TILE_STATE is not None:
-            # 平铺中点了某个平铺窗口 → 放大它（退出平铺）；AI 窗口自己弹到前台不算（除非光标就在它上面=你点的）
+            # 平铺中点了某个平铺窗口 → 放大它（退出平铺）。
+            # 对话窗口（AI 类：WorkBuddy / Antigravity 等）点了不放大：方便直接在平铺的小窗里打字；
+            # 要放大它们点右侧对应卡片即可。其他窗口（资源管理器等）点边缘或任意非对话框区域都会放大。
             if TILE_STATE == "tile":
                 w = next((z for z in WINS if z["hwnd"] == hwnd), None)
-                if w is not None and hwnd not in RESTING and not user32.IsIconic(hwnd) and user32.IsWindowVisible(hwnd):
-                    if (not is_ai(hwnd)) or _cursor_in_window(hwnd):
+                if w is not None and not user32.IsIconic(hwnd) and user32.IsWindowVisible(hwnd):
+                    if not is_ai(hwnd):
                         promote(hwnd)
             return
         if hwnd == MAIN:

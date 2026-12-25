@@ -12,6 +12,7 @@
   九宫格托盘、右键调小·固定·关闭、拖拽排序、滚轮、四边停靠、悬浮球、AI 守护
 """
 import ctypes, ctypes.wintypes as wt, json, os, sys, time, glob, math, threading, gc, bisect
+import ctypes, ctypes.wintypes as wt, json, os, sys, time, glob, math, threading, gc, bisect
 BASE = os.path.dirname(os.path.abspath(__file__))
 _PYLIBS = os.environ.get("SIDEDOCK_PYLIBS")
 if _PYLIBS:
@@ -25,12 +26,13 @@ JSONL_GLOB = os.environ.get("SIDEDOCK_JSONL_GLOB", "")
 FONT = r"C:\Windows\Fonts\msyh.ttc"
 FONT_B = r"C:\Windows\Fonts\msyhbd.ttc"
 AI_KEYS = ("workbuddy", "antigravity", "gemini", "aionui", "aioncore", "codex", "claude", "deepseek", "dsh", "chatgpt", "openai", "muse")
-AUTO_STASH_AI_PAGE = True    # True=AI 自己后台打开的文件夹/网页收进九宫格；你亲手点开的永远留在桌面
-HUMAN_OPEN_IDLE_S = 6.0     # 窗口冒出来前 6 秒内你真实按过鼠标键/键盘键（低层钩子记录，不含软件模拟）→ 算你点开的
+AUTO_STASH_AI_PAGE = True    # True=AI 自己后台打开的文件夹/网页收进九宫格；你亲手点开的永远留在桌面（判定看键鼠输入时间，不看前台窗口是谁）
+START_T = time.time()           # 本进程启动时刻：启动后前 5 秒的首轮枚举不收纳任何已存在窗口（重启停靠栏不能把桌面上的文件夹/浏览器收走）
+HUMAN_OPEN_IDLE_S = 6.0     # 窗口冒出来前 6 秒内你真实按过鼠标键/键盘键（低层钩子记录，不含软件模拟）→ 算你点开的；否则算 AI 自己打开的
 _HUMAN_INPUT = [0.0]         # 最近一次真人硬件键鼠输入的时刻（秒；低层钩子维护）
 def _human_idle_s():
+    """距上次真人硬件键鼠输入过了多少秒（用低层钩子记的，不用 GetLastInputInfo——启动 Chrome 会把后者清零）"""
     return time.time() - _HUMAN_INPUT[0] if _HUMAN_INPUT[0] else 999.0
-AUTO_STASH_AI_PAGE = False   # True=AI 打开/后台冒出的文件夹、浏览器自动收进九宫格；False=当普通窗口留在桌面（可参与平铺）
 
 # ---- 台前调度规格（逐项对照 Atrium 源码 stage_paint.cpp / stage_layout.cpp / stage_merge.h / genie_mesh.h）----
 CARD_W, CARD_H, CARD_GAP = 176, 112, 36          # kStageBoxW / kStageBoxH / kStageSlotGap
@@ -96,6 +98,8 @@ user32.WindowFromPoint.argtypes = [wt.POINT]
 user32.WindowFromPoint.restype = wt.HWND
 user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
 user32.GetAncestor.restype = wt.HWND
+user32.GetParent.argtypes = [wt.HWND]
+user32.GetParent.restype = wt.HWND
 user32.GetDC.restype = wt.HDC
 user32.GetDC.argtypes = [wt.HWND]
 user32.GetWindowDC.restype = wt.HDC
@@ -676,13 +680,15 @@ TILE_RECTS = {}          # hwnd -> (x, y, w, h) 平铺/收起时的位置（还�
 TILE_ORDER = []          # 平铺/收起的窗口顺序
 TILE_RAW = False         # "min" 是否由普通状态直接收起（还原后回普通状态，而不是回平铺态）
 _TILE_FIX_T = {}         # hwnd -> 上次被“平铺守护”拉回格子的时间（防抖动节流）
-_TILE_MOUSE = {"down": None}   # 平铺态下的一次鼠标按下记录
-_TILE_Q = []                  # 平铺交互队列
-_TILE_USER_TS = {}             # hwnd -> 用户最近拖动时刻
+_TILE_MOUSE = {"down": None}   # 平铺态下的一次鼠标按下记录 {x, y, hwnd}（UP 时判断是点击还是拖拽）
+_TILE_Q = []                  # 钩子投给主循环处理的平铺交互队列
+_TILE_USER_TS = {}             # hwnd -> 用户最近拖动它的时刻（守护据此放行）
+_ON_DESK_SIG = [None]           # 上一帧各卡片 on_desk 状态（变化即触发重绘）
+_TILE_REFLOW_AT = [0.0]        # 平铺态检测到窗口被关掉/最小化后，计划重排的时刻（0.25s 合并连续关闭）
 BULK_MIN_UNTIL = 0.0     # 批量最小化期间不播 genie 动画
 LAST_FG = None           # 上一个前台窗口（判断是不是 AI 打开了文件夹）
 AI_FOLDER = {}           # hwnd -> 最近一次被收进卡片的时间（AI 打开的新文件夹窗口，短时间内被 Explorer 再次激活要再收一次）
-_AI_TRACE = []
+_AI_TRACE = []          # 诊断：AI 文件夹判定轨迹（最多留 200 条）
 AUTO_MAIN_HOLD = False   # 主窗口被任务栏收起时置 True：舞台不自动换主窗口（保持系统原生叠放）
 CLOSE_HOLD = False       # 用户从停靠栏 ✕ 关掉主窗口后置 True：只关这一个，不自动把别的窗口顶到主区（可以连着关几个 ✕）；用户主动点开某个窗口（promote）才解除
 _BALL_TOP_T = [0.0]      # 上次把悬浮球提到最上层的时间
@@ -843,7 +849,11 @@ def enum_candidates():
                     else:
                         _vx0, _vy0, _vx1, _vy1 = 0, 0, 1920, 1080
                     if r.right <= _vx0 - 200 or r.bottom <= _vy0 - 200 or r.left >= _vx1 + 200 or r.top >= _vy1 + 200:
-                        return True
+                        # 例外：WorkBuddy 国内/国际版被应用自己挪到屏外（收进托盘 / 更新重启后停在 -32000，又没走系统最小化）
+                        # 时照样收进停靠栏当“已收起”卡片，点一下能拉回主区；否则它既不在桌面上、又进不了卡片，窗口就彻底找不回来（2026-12-25 国际版踩过）
+                        if exe_of(h).lower() not in ("workbuddy-app.exe", "workbuddyai-app.exe"):
+                            return True
+                        RESTING.add(h)
                 except Exception:
                     pass
             out.append(h)
@@ -882,7 +892,7 @@ def refresh_windows():
                 pass
             # AI 打开的文件夹 / 浏览器页面（后台弹出、没抢到前台）：静默收进九宫格待机（不进侧栏卡片）
             try:
-                if (AUTO_STASH_AI_PAGE and not w["small"] and not user32.IsIconic(h) and h not in RESTING and MAIN != h and _is_ai_page(h)):
+                if (AUTO_STASH_AI_PAGE and time.time() - START_T >= 5.0 and not w["small"] and not user32.IsIconic(h) and h not in RESTING and MAIN != h and _is_ai_page(h)):
                     _fg = user32.GetForegroundWindow()
                     if _fg != h and _human_idle_s() > HUMAN_OPEN_IDLE_S:   # 只收“你没在动手时自己冒出来”的；你刚按键点鼠标打开的绝对不动
                         w["small"] = True
@@ -951,6 +961,44 @@ def dump_live():
         json.dump(d, open(os.path.join(BASE, "live.json"), "w", encoding="utf-8"))
     except Exception:
         pass
+
+
+def _dbg_dump():
+    """诊断快照（调试用）：真实窗口状态 + 停靠栏内部状态"""
+    try:
+        wins = []
+        for w in WINS:
+            hv = w["hwnd"]
+            r = wt.RECT()
+            ok = bool(user32.IsWindow(hv))
+            if ok:
+                user32.GetWindowRect(hv, ctypes.byref(r))
+            wins.append({"hwnd": hv, "exe": w["exe"], "title": w["title"][:40], "small": w["small"], "pinned": w["pinned"],
+                         "resting": hv in RESTING, "alive": ok,
+                         "visible": bool(user32.IsWindowVisible(hv)) if ok else False,
+                         "iconic": bool(user32.IsIconic(hv)) if ok else False,
+                         "rect": (r.left, r.top, r.right - r.left, r.bottom - r.top) if ok else None})
+        d = {"now": time.time(), "tile": TILE_STATE, "main": MAIN, "suppress_in": round(max(0.0, SUPPRESS - time.time()), 2),
+             "resting": sorted(RESTING), "tileable": [w["hwnd"] for w in _tileable()], "tile_rects": TILE_RECTS,
+             "tile_order": TILE_ORDER, "fg": user32.GetForegroundWindow(), "wins": wins, "ai_trace": _AI_TRACE[-120:]}
+        json.dump(d, open(os.path.join(BASE, "debug.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    except Exception:
+        log_err()
+
+
+def on_desk(w):
+    """窗口此刻是不是真的正开在桌面上（可见、没最小化、窗口还在）——不看 RESTING 名单（可能残留）。
+    用于卡片上的「已打开 / 已收起」标识：绿点+亮=正开着，灰点+压暗=已收起。"""
+    try:
+        hv = w["hwnd"]
+        if not user32.IsWindow(hv) or user32.IsIconic(hv) or not user32.IsWindowVisible(hv):
+            return False
+        r = wt.RECT()
+        if not user32.GetWindowRect(hv, ctypes.byref(r)) or r.left < -10000:
+            return False
+        return True
+    except Exception:
+        return False
 
 
 def big_wins():
@@ -1513,6 +1561,27 @@ def render_card_sprite(w, angle, k, cy, rows, n_work, reply, frame, main, hover,
         spr.alpha_composite(btn, (int(round(cx_ - r - 4)), int(round(cy_ - r - 4))))
     if w.get("pinned"):
         spr.alpha_composite(pin_img(14), (SPR_CX + 80, SPR_CY - 66))
+    # —— 开关状态标识（一律按窗口真实状态 on_desk，不看 RESTING）——
+    # 正开在桌面：卡片压一圈绿框 + 内上角绿点；已收起/最小化：整张卡片压暗 + 灰点。一眼分清哪个开着。
+    on = on_desk(w)
+    if on:
+        d = ImageDraw.Draw(spr)
+        d.line([(p[0], p[1]) for p in q] + [q[0]], fill=(48, 209, 88, 210), width=2, joint="curve")
+    else:
+        a = spr.getchannel("A")
+        veil = Image.new("RGBA", spr.size, (14, 18, 30, 255))
+        veil.putalpha(a.point(lambda v: int(v * 0.56)))
+        spr = Image.alpha_composite(spr, veil)
+    vx0, vy0 = q[0]
+    dotx = vx0 + (SPR_CX - vx0) * 0.14
+    doty = vy0 + (SPR_CY - vy0) * 0.12
+    d = ImageDraw.Draw(spr)
+    rr = 8
+    d.ellipse((dotx - rr - 2, doty - rr - 2, dotx + rr + 2, doty + rr + 2), fill=(18, 22, 34, 230))
+    if on:
+        d.ellipse((dotx - rr, doty - rr, dotx + rr, doty + rr), fill=(48, 209, 88, 255), outline=(255, 255, 255, 255), width=2)
+    else:
+        d.ellipse((dotx - rr + 1, doty - rr + 1, dotx + rr - 1, doty + rr - 1), fill=(150, 155, 168, 235))
     return spr
 
 
@@ -1539,7 +1608,7 @@ def get_card_sprite(w, angle, k, cy, rows, n_work, reply, frame, main, hover, cl
     ang = round(angle * 10.0) / 10.0   # 0.1° 一档
     kq = round(k * 200.0) / 200.0      # 0.005 一档（≈0.5px，肉眼无感但少建一半精灵）
     ck = (hv, ang, kq, cyk, SNAP_VER.get(hv, 0), len(rows), reply[:20],
-          (frame % 30) if wb else 0, main, hover, round(close_a, 1), close_hot, w.get("pinned"), hv in RESTING, w["title"], sel)
+          (frame % 30) if wb else 0, main, hover, round(close_a, 1), close_hot, w.get("pinned"), hv in RESTING, w["title"], sel, on_desk(w))
     if ck in SPR_CACHE:
         return SPR_CACHE[ck]
     cnt_add("spr")
@@ -1560,7 +1629,7 @@ def pill_img(w, rows, n_work, frame, main, k, wb, minimized):
     cw = int(round(CARD_W * min(1.0, k + 0.02) / 4.0)) * 4   # 4px 一档：悬停缩放/滑行时胶囊不必每 1px 重建
     ch = 26
     v0 = rows[0] if rows else None
-    key = (w["hwnd"], cw, n_work, main, wb, minimized, (frame % 30) if n_work else 0,
+    key = (w["hwnd"], cw, n_work, main, wb, minimized, on_desk(w), (frame % 30) if n_work else 0,
            v0["title"] if v0 else "", v0["state"] if v0 else "", len(rows))
     if key in PILL_CACHE:
         return PILL_CACHE[key]
@@ -1576,7 +1645,7 @@ def pill_img(w, rows, n_work, frame, main, k, wb, minimized):
                 im.alpha_composite(check_img(12, GREEN), (9, 6))
             d = ImageDraw.Draw(im)
             extra = "  +%d" % (len(rows) - 1) if len(rows) > 1 else ""
-            d.text((26, 5), fit(v0["title"] + extra, f, cw - 40), font=f, fill=(255, 255, 255, 245))
+            d.text((26, 5), fit(v0["title"] + extra, f, cw - 54), font=f, fill=(255, 255, 255, 245) if on_desk(w) else (210, 214, 224, 210))
         else:
             d.text((12, 5), "空闲中", font=f, fill=(255, 255, 255, 200))
         bx1, bx2, by = 10, cw - 10, ch - 5
@@ -1592,12 +1661,14 @@ def pill_img(w, rows, n_work, frame, main, k, wb, minimized):
             d.rounded_rectangle((bx1, by, bx2, by + 3), 1, fill=GREEN)
     else:
         letter, label, col = app_info(w["exe"])
-        if minimized:
-            st = "已收起 · 点我还原"
-        else:
-            st = "主窗口" if main else "运行中"
-        d.text((11, 5), fit(label, f, cw - 78), font=f, fill=(255, 255, 255, 240))
-        d.text((cw - 11, 5), st, font=f, fill=(140, 190, 255, 255) if (main and not minimized) else (255, 255, 255, 170), anchor="ra")
+        st = "已收起" if minimized else "已打开"
+        d.ellipse((12, 10, 20, 18), fill=(150, 155, 168, 235) if minimized else (48, 209, 88, 255))
+        d.text((25, 5), fit(label, f, cw - 88), font=f, fill=(255, 255, 255, 235) if not minimized else (210, 214, 224, 200))
+        d.text((cw - 10, 5), st, font=f, fill=(48, 209, 88, 255) if not minimized else (165, 170, 182, 235), anchor="ra")
+    if wb:
+        _d = ImageDraw.Draw(im)
+        _on = on_desk(w)
+        _d.ellipse((cw - 16, 8, cw - 6, 18), fill=(48, 209, 88, 255) if _on else (150, 155, 168, 235), outline=(255, 255, 255, 220), width=1)
     if len(PILL_CACHE) >= 120:
         for _k in list(PILL_CACHE.keys())[:40]:
             PILL_CACHE.pop(_k, None)
@@ -1726,8 +1797,13 @@ def tray_img(now):
         hv_ = sw_["hwnd"]
         main = hv_ == MAIN
         im.alpha_composite(cell_img(sw_), (rx, ry))
-        if hv_ in RESTING and not main:
-            im.alpha_composite(rrect(CELL_W, CELL_H, 8, fill=(14, 18, 30, 86)), (rx, ry))   # 待机中：压暗一点
+        _on = on_desk(sw_)
+        if not _on:
+            im.alpha_composite(rrect(CELL_W, CELL_H, 8, fill=(14, 18, 30, 150)), (rx, ry))   # 没开在桌面：明显压暗
+        _cd = ImageDraw.Draw(im)
+        _cy = ry + CELL_H - 7
+        _cd.ellipse((rx + 2, _cy - 5, rx + 12, _cy + 5), fill=(14, 18, 30, 235))
+        _cd.ellipse((rx + 3, _cy - 4, rx + 11, _cy + 4), fill=(48, 209, 88, 255) if _on else (150, 155, 168, 235))
         im.alpha_composite(rrect(CELL_W, CELL_H, 8, fill=None, outline=ACCENT if main else (255, 255, 255, 120), width=2 if main else 1), (rx, ry))
         if sw_.get("pinned"):
             # 小钉子：左上角橙色图钉（钉在格子里，不自动弹出、不来回串）；悬停时加橙圈提示可点掉
@@ -1851,7 +1927,7 @@ def render_overlay(now, hover_menu=False, preview=False):
         cx, cy, angle, k, opacity, rv = card_pose(i, w, now)
         if opacity <= 0.01:
             continue
-        pim = pill_img(w, rows, n_work, FRAME, hv == MAIN, round(k * 100.0) / 100.0, is_wb(w), hv in RESTING)
+        pim = pill_img(w, rows, n_work, FRAME, hv == MAIN, round(k * 100.0) / 100.0, is_wb(w), not on_desk(w))
         if opacity < 0.995:
             pim = pim.copy()
             pim.putalpha(pim.getchannel("A").point(lambda v, a=opacity: int(v * a)))
@@ -2549,6 +2625,7 @@ def promote(hwnd, restore_from=None, anim=True):
         start_genie_out(next((w for w in WINS if w["hwnd"] == hwnd), {"hwnd": hwnd}), restore_from)
         return
     MAIN = hwnd
+    RESTING.discard(hwnd)   # 进了主区就不再是“已收起”（屏外停靠态还原时不会触发 MINIMIZEEND，只能在这清）
     if user32.IsZoomed(hwnd) or user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)
     x, y, w, h = main_rect()
@@ -2556,9 +2633,12 @@ def promote(hwnd, restore_from=None, anim=True):
     if anim:
         r = wt.RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(r))
-        ANIM = {"hwnd": hwnd, "from": (r.left, r.top, r.right - r.left, r.bottom - r.top), "to": (x, y, w, h),
-                "t0": time.time(), "dur": 0.30}
-    else:
+        if r.left < -10000 or r.top < -10000:
+            anim = False    # 屏外停靠态（WorkBuddy 被挪到 -32000 之类）：直接摆到位，不从屏幕外飞进来
+        else:
+            ANIM = {"hwnd": hwnd, "from": (r.left, r.top, r.right - r.left, r.bottom - r.top), "to": (x, y, w, h),
+                    "t0": time.time(), "dur": 0.30}
+    if not anim:
         user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0014 | 0x0010)
     user32.SetForegroundWindow(hwnd)
     for o in WINS:
@@ -2670,6 +2750,7 @@ def tile_reset():
     _TILE_MOUSE["down"] = None
     _TILE_Q.clear()
     _TILE_USER_TS.clear()
+    _TILE_REFLOW_AT[0] = 0.0
 
 
 def tile_layout():
@@ -2737,6 +2818,41 @@ def tile_minimize():
     MAIN = None
     AUTO_MAIN_HOLD = False
     CARD_SEL.clear()
+    DIRTY = True
+    return True
+
+
+def _tile_reflow():
+    """平铺态下少了窗口（被关掉/最小化）→ 剩下的按原顺序重新排成新网格（6→5、4→3），保持平铺态、绝不退出放大"""
+    global TILE_ORDER, TILE_RECTS, SUPPRESS, DIRTY
+    if GEO is None:
+        return False
+    order = [hv for hv in TILE_ORDER if user32.IsWindow(hv) and user32.IsWindowVisible(hv) and not user32.IsIconic(hv)]
+    if not order:
+        tile_reset()
+        DIRTY = True
+        return False
+    wins = [w for hv in order for w in WINS if w["hwnd"] == hv]
+    for hv in order:
+        if all(w["hwnd"] != hv for w in wins):
+            wins.append({"hwnd": hv, "small": False})
+    rects = _tile_grid(GEO.main_rect, len(wins))
+    SUPPRESS = time.time() + 0.5
+    new_rects = {}
+    new_order = []
+    for w, r in zip(wins, rects):
+        hv = w["hwnd"]
+        if user32.IsZoomed(hv) or user32.IsIconic(hv):
+            user32.ShowWindow(hv, 9)
+        user32.SetWindowPos(hv, 0, int(r[0]), int(r[1]), int(r[2]), int(r[3]), 0x0414)
+        RESTING.discard(hv)
+        MIN_PENDING.pop(hv, None)
+        new_rects[hv] = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+        new_order.append(hv)
+    TILE_ORDER = new_order
+    TILE_RECTS = new_rects
+    TILE_STATE = "tile"
+    _TILE_USER_TS.clear()
     DIRTY = True
     return True
 
@@ -2925,12 +3041,12 @@ def batch_promote(sel=None, target_hwnd=None):
             user32.SetWindowPos(hv, wt.HWND(1), mx, my, mw, mh, 0x0410)
         except Exception:
             pass
-    if (thv in RESTING or user32.IsIconic(thv)) and src is not None:
-        promote(thv, restore_from=src)          # genie 从卡片/格子飞出还原到主区
+    if (thv in RESTING or user32.IsIconic(thv)) and src is not None and user32.IsIconic(thv):
+        promote(thv, restore_from=src)          # genie 从卡片/格子飞出还原到主区（仅限真最小化的窗口，屏外停靠态抓不到精灵）
     else:
         RESTING.discard(thv)
         MIN_PENDING.pop(thv, None)
-        promote(thv, anim=True)                 # 从当前位置顺滑放大到主区
+        promote(thv, anim=True)                 # 从当前位置顺滑放大到主区（屏外停靠态会由 promote 内部改成直接摆位）
     DIRTY = True
     return len(ws)
 
@@ -3075,6 +3191,11 @@ def tick():
     if sig != _TASK_SIG[0]:
         _TASK_SIG[0] = sig
         DIRTY = True
+    # 窗口「是否在桌面打开」状态一变就立刻重绘卡片（否则还停在旧缓存精灵上，出现明明开着却显示灰点“已收起”）
+    _od = tuple((w["hwnd"], on_desk(w)) for w in WINS)
+    if _od != _ON_DESK_SIG[0]:
+        _ON_DESK_SIG[0] = _od
+        DIRTY = True
     if now - _last_refresh >= 1.0:
         if GENIE or GENIE_HOLD or GENIE_FADE:
             # 飞行/落地淡出期间不枚举窗口（一次 5~10ms 会顶掉一帧）；结束后 0.15s 补刷
@@ -3093,6 +3214,21 @@ def tick():
     # 平铺态鼠标交互（点击放大 / 拖拽后保持位置尺寸）在主循环执行
     if _TILE_Q:
         _apply_tile_queue()
+    # 平铺态下有关掉的窗口或最小化的窗口 → 剩余窗口重排成新网格，绝不退出平铺跳满屏
+    if TILE_STATE == "tile" and TILE_ORDER:
+        _lost = False
+        for _hv in TILE_ORDER:
+            if not user32.IsWindow(_hv) or user32.IsIconic(_hv) or not user32.IsWindowVisible(_hv):
+                _lost = True
+                break
+        if _lost and _TILE_REFLOW_AT[0] == 0.0:
+            _TILE_REFLOW_AT[0] = now + 0.25
+        elif not _lost:
+            _TILE_REFLOW_AT[0] = 0.0
+        if _TILE_REFLOW_AT[0] and now >= _TILE_REFLOW_AT[0]:
+            _TILE_REFLOW_AT[0] = 0.0
+            if TILE_STATE == "tile":
+                _tile_reflow()
     # 平铺守护：平铺态下，谁的窗口自己最大化 / 放大越界盖住别人格子（Antigravity 这类 Electron 窗口
     # 被 resize 后常自己把最大化状态复原），就拉回它自己的格子。
     # 用户手动拖窗口 / 调大小（左键按着）时不干预；往小里缩也不干预，绝不跟用户手劲对着干。
@@ -3471,6 +3607,34 @@ def dock_proc(hwnd, msg, wp, lp):
             except Exception:
                 log_err()
             return 0
+        if msg == 0x8002:  # 调试/自动化：1=写诊断 2=平铺 3=全部暂收 4=还原 5=一键整理
+            try:
+                if lp == 1:
+                    refresh_windows()
+                    _dbg_dump()
+                elif lp == 2:
+                    tile_layout()
+                elif lp == 3:
+                    tile_minimize()
+                elif lp == 4:
+                    tile_restore()
+                elif lp == 5:
+                    arrange_all()
+                elif lp == 6:   # 仅调试测试用：模拟“人刚按过鼠标/键盘”
+                    _HUMAN_INPUT[0] = time.time()
+                elif lp == 7:   # 仅调试测试用：把指定 hwnd 从九宫格小窗放回桌面大卡片
+                    _w = next((z for z in WINS if z["hwnd"] == int(wp)), None)
+                    if _w is not None:
+                        _w["small"] = False
+                        _w["pinned"] = False
+                        RESTING.discard(_w["hwnd"])
+                        if user32.IsWindow(_w["hwnd"]) and user32.IsIconic(_w["hwnd"]):
+                            user32.ShowWindow(_w["hwnd"], 9)
+                        sync_geo()
+                        DIRTY = True
+            except Exception:
+                log_err()
+            return 0
         if msg == 0x020A:  # 滚轮（wParam 高字 = delta；循环分页）
             delta = ctypes.c_short((wp >> 16) & 0xFFFF).value
             steps = int(delta / 120)
@@ -3647,11 +3811,15 @@ def dock_proc(hwnd, msg, wp, lp):
                             close_window(w2)
                         elif kind == "card" and w2:
                             if w2["hwnd"] in RESTING:
-                                # 已收起：genie 从卡片飞出还原
-                                cx, cy, angle, k, op, rv = card_pose(idx, w2, now)
-                                sx_ = GEO.win_x + cx - CARD_W / 2.0
-                                sy_ = GEO.win_y + cy - CARD_H / 2.0
-                                promote(w2["hwnd"], restore_from=(sx_, sy_, CARD_W, CARD_H))
+                                if not user32.IsIconic(w2["hwnd"]):
+                                    # 屏外停靠态（WorkBuddy 两版被挪到 -32000 且没最小化）：抓不到 genie 精灵，直接摆回主区
+                                    promote(w2["hwnd"], anim=False)
+                                else:
+                                    # 已收起：genie 从卡片飞出还原
+                                    cx, cy, angle, k, op, rv = card_pose(idx, w2, now)
+                                    sx_ = GEO.win_x + cx - CARD_W / 2.0
+                                    sy_ = GEO.win_y + cy - CARD_H / 2.0
+                                    promote(w2["hwnd"], restore_from=(sx_, sy_, CARD_W, CARD_H))
                             elif w2["hwnd"] == MAIN and TILE_STATE is None and user32.IsWindowVisible(w2["hwnd"]):
                                 # 主窗口的卡片再点一下 → 缩回去（最小化，genie 吸入）；平铺态下点卡片=放大该窗口
                                 minimize_window(w2)
@@ -3860,7 +4028,7 @@ def _is_ai_folder(hwnd, prev_fg):
       · 6 秒内你刚点过/敲过 → 你打开的（在 WorkBuddy 里点路径也算）→ 普通窗口留在桌面；
       · 6 秒内你一下都没按，它自己冒出来抢前台 → AI 后台开的 → 收进九宫格，不打扰你。
     为什么不再看“前一个前台窗口是不是 AI”：你在 WorkBuddy 里点文件夹路径时，前一个前台窗口当然也是 AI。"""
-    if not AUTO_STASH_AI_PAGE:
+    if not AUTO_STASH_AI_PAGE or time.time() - START_T < 5.0:
         return False
     try:
         if hwnd in RESTING:
@@ -4147,14 +4315,10 @@ _HOOK_LL = None
 _LLHOOK = None
 _KBHOOK = None
 _HOOK_KB = None
-_HOOK_KB_REF = None
-
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
 
 
 INPUT_CLS_HINTS = ("edit", "richedit", "scintilla", "omnibox", "textarea", "inputbox", "searchbox", "consolewindow")
+
 
 def _is_input_point(hwnd, x, y):
     """(x,y) 是不是这个窗口里“能打字输入”的位置：
@@ -4218,13 +4382,20 @@ def _apply_tile_queue():
                 # 用户拖拽/缩放过窗口 → 以他现在摆出来的位置尺寸为准，之后守护也按这个保持
                 TILE_RECTS[hwnd] = cur
                 continue
-            # 纯点击：点输入区 → 不放大（点击已正常落到输入框里）；点其它位置 → 放大当前窗口
+            # 右上角按钮区（最小化/最大化/关闭 ✕）→ 绝不放大（否则点 ✕ 会先退出平铺放大再关窗）
+            if x >= r.right - 170 and y <= r.top + 42:
+                continue
+            # 点输入区 → 不放大；点其它位置 → 放大当前窗口
             if _is_input_point(hwnd, x, y):
                 continue
             if hwnd in TILE_ORDER or hwnd in [w["hwnd"] for w in WINS]:
                 promote(hwnd, anim=False)
         except Exception:
             log_err()
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
 
 
 def ll_kb(code, wp, lp):

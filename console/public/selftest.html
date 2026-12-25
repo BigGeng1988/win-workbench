@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>中控台自检页</title>
+<style>
+  body { margin: 0; font-family: "Microsoft YaHei", sans-serif; background: #f4f6fa; color: #111; }
+  .wrap { padding: 24px; }
+  h1 { font-size: 22px; margin: 0 0 12px; }
+  button { font-size: 18px; padding: 14px 26px; margin: 8px 8px 8px 0; cursor: pointer; }
+  input { font-size: 18px; padding: 10px 12px; width: 420px; }
+  .box { background: #fff; border: 1px solid #d5dbe6; border-radius: 10px; padding: 16px; margin: 12px 0; }
+  .big { font-size: 20px; font-weight: 700; }
+  .tall { height: 2600px; background: linear-gradient(#e8eefc, #fdf3e7); margin-top: 16px; border-radius: 10px; padding: 16px; }
+  code { background: #eef1f6; padding: 2px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>中控台自检页（仅本地 127.0.0.1 使用）</h1>
+  <div class="box">
+    <div>点击计数：<span id="clicks" class="big">0</span>　最后点击坐标：<span id="lastxy">-</span></div>
+    <div>键盘输入：<input id="inp" placeholder="在这里打字测试键盘转发" /></div>
+    <div>滚动位置 scrollY：<span id="sy" class="big">0</span></div>
+    <div>持久 Cookie：<span id="cookie" class="big">(无)</span></div>
+  </div>
+  <button id="btnA">点我 +1</button>
+  <button id="btnB">点我 +10</button>
+  <button id="btnCookie">写入 30 天持久 Cookie</button>
+  <div class="tall"><div class="big">往下滚 → 这里是很长的页面（用于测试滚轮转发）</div></div>
+</div>
+<script>
+  const state = { clicks: 0, last: null, scrollY: 0, cookie: '' };
+  window.__test = state;
+  const $ = (id) => document.getElementById(id);
+  function refresh() {
+    $('clicks').textContent = state.clicks;
+    $('lastxy').textContent = state.last ? state.last.join(',') : '-';
+    $('sy').textContent = state.scrollY;
+    $('cookie').textContent = state.cookie || '(无)';
+  }
+  document.addEventListener('click', (e) => {
+    state.last = [Math.round(e.clientX), Math.round(e.clientY)];
+    if (e.target.id === 'btnA') state.clicks += 1;
+    if (e.target.id === 'btnB') state.clicks += 10;
+    if (e.target.id === 'btnCookie') {
+      document.cookie = 'cell_persist=ok-' + Date.now() + '; max-age=2592000; path=/';
+      state.cookie = document.cookie;
+    }
+    refresh();
+  });
+  window.addEventListener('scroll', () => { state.scrollY = Math.round(window.scrollY); refresh(); });
+  state.cookie = document.cookie;
+  refresh();
+</script>
+</body>
+</html>

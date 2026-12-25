@@ -1,0 +1,15 @@
+node_modules/
+__pycache__/
+*.pyc
+*.log
+*.bak*
+.tmp/
+profiles/
+*.png
+*.jpg
+*.jpeg
+
+# 本机配置与运行态（不入库）
+config.json
+state.json
+live.json

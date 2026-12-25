@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chrome 六格中控台</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">▦</span>
+      <div>
+        <div class="title">Chrome 六格中控台</div>
+        <div class="sub">标签 2 · AI 工作区 · 本机 127.0.0.1 · 0 元</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="hint">图钉=常驻 · 双击标题/点 ⤢ 放大 · 滚轮切主格 · Shift+滚轮调比例 · 视口自动适配格框（主格底栏可切「桌面宽」；Ctrl+滚轮/＋－ 手动微调，Ctrl+0 回适配）· 拖小格到四边换停靠 · Esc 回六格</span>
+      <div id="dockGroup" class="dock-group" role="group" aria-label="小格停靠位置" title="主格放大时，5 个小格停靠在哪一边（也可直接拖动小格到屏幕边缘）">
+        <span class="dock-label">小格</span>
+        <button class="btn dock-btn" data-dock="top" title="小格停靠在 上方">上</button>
+        <button class="btn dock-btn" data-dock="bottom" title="小格停靠在 下方（横屏页面推荐，主格宽度全给满）">下</button>
+        <button class="btn dock-btn" data-dock="left" title="小格停靠在 左侧">左</button>
+        <button class="btn dock-btn" data-dock="right" title="小格停靠在 右侧">右</button>
+      </div>
+      <button id="btnLayout" class="btn layout-btn" title="点击切换：六格均等 / 主格放大（约 4/5）">▣ 六格均等</button>
+      <span id="serverInfo" class="muted">连接中…</span>
+      <button id="btnLaunchAll" class="btn">启动全部格子</button>
+    </div>
+  </header>
+
+  <main id="grid" class="grid mode-grid" data-dock="right">
+    <div id="dockZones" class="dock-zones" hidden>
+      <div class="dock-zone" data-side="top">停靠到上方</div>
+      <div class="dock-zone" data-side="bottom">停靠到下方</div>
+      <div class="dock-zone" data-side="left">停靠到左侧</div>
+      <div class="dock-zone" data-side="right">停靠到右侧</div>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,58 @@
+{
+  "console": {
+    "host": "127.0.0.1",
+    "port": 8788
+  },
+  "chromePath": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "profileRoot": "D:\\ChromeProfiles",
+  "windowSize": "1280,860",
+  "windowPosition": "-32000,-32000",
+  "screencast": {
+    "format": "jpeg",
+    "quality": 60,
+    "maxWidth": 640,
+    "maxHeight": 480,
+    "everyNthFrame": 1,
+    "mainQuality": 84,
+    "mainMaxWidth": 1600
+  },
+  "cells": [
+    {
+      "id": "cell-1",
+      "name": "站点 A（常驻）",
+      "port": 9232,
+      "profileDir": "D:\\ChromeProfiles\\cell-1",
+      "startUrl": "https://example.com/",
+      "enabled": true,
+      "pinned": true
+    },
+    {
+      "id": "cell-2",
+      "name": "站点 B（常驻）",
+      "port": 9233,
+      "profileDir": "D:\\ChromeProfiles\\cell-2",
+      "startUrl": "https://example.org/",
+      "enabled": true,
+      "pinned": true
+    },
+    {
+      "id": "cell-3",
+      "name": "站点 C（按需）",
+      "port": 9234,
+      "profileDir": "D:\\ChromeProfiles\\cell-3",
+      "startUrl": "https://example.net/",
+      "enabled": true,
+      "pinned": false
+    },
+    {
+      "id": "cell-4",
+      "name": "站点 D（按需）",
+      "port": 9235,
+      "profileDir": "D:\\ChromeProfiles\\cell-4",
+      "startUrl": "https://example.edu/",
+      "enabled": true,
+      "pinned": false,
+      "proxy": ""
+    }
+  ]
+}

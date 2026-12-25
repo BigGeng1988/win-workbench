@@ -676,6 +676,9 @@ TILE_RECTS = {}          # hwnd -> (x, y, w, h) 平铺/收起时的位置（还�
 TILE_ORDER = []          # 平铺/收起的窗口顺序
 TILE_RAW = False         # "min" 是否由普通状态直接收起（还原后回普通状态，而不是回平铺态）
 _TILE_FIX_T = {}         # hwnd -> 上次被“平铺守护”拉回格子的时间（防抖动节流）
+_TILE_MOUSE = {"down": None}   # 平铺态下的一次鼠标按下记录
+_TILE_Q = []                  # 平铺交互队列
+_TILE_USER_TS = {}             # hwnd -> 用户最近拖动时刻
 BULK_MIN_UNTIL = 0.0     # 批量最小化期间不播 genie 动画
 LAST_FG = None           # 上一个前台窗口（判断是不是 AI 打开了文件夹）
 AI_FOLDER = {}           # hwnd -> 最近一次被收进卡片的时间（AI 打开的新文件夹窗口，短时间内被 Explorer 再次激活要再收一次）
@@ -2664,6 +2667,9 @@ def tile_reset():
     TILE_RAW = False
     TILE_ORDER = []
     TILE_RECTS = {}
+    _TILE_MOUSE["down"] = None
+    _TILE_Q.clear()
+    _TILE_USER_TS.clear()
 
 
 def tile_layout():
@@ -3077,6 +3083,9 @@ def tick():
             _ph = _pw["hwnd"]
             if now > PIN_ALLOW.get(_ph, 0.0) and user32.IsWindow(_ph) and user32.IsWindowVisible(_ph) and not user32.IsIconic(_ph):
                 _stash_pinned_small(_ph)
+    # 平铺态鼠标交互（点击放大 / 拖拽后保持位置尺寸）在主循环执行
+    if _TILE_Q:
+        _apply_tile_queue()
     # 平铺守护：平铺态下，谁的窗口自己最大化 / 放大越界盖住别人格子（Antigravity 这类 Electron 窗口
     # 被 resize 后常自己把最大化状态复原），就拉回它自己的格子。
     # 用户手动拖窗口 / 调大小（左键按着）时不干预；往小里缩也不干预，绝不跟用户手劲对着干。
@@ -3085,6 +3094,16 @@ def tick():
             _lbtn = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
         except Exception:
             _lbtn = False
+        if _lbtn:
+            # 用户正按着左键：可能正在拖窗口/调大小，记录光标下平铺窗口的最近改动时间，松手后保持
+            for _hv in list(TILE_RECTS.keys()):
+                if _hv in TILE_ORDER and user32.IsWindow(_hv) and not user32.IsIconic(_hv):
+                    _rr = wt.RECT()
+                    if user32.GetWindowRect(_hv, ctypes.byref(_rr)):
+                        _c = (_rr.left, _rr.top, _rr.right - _rr.left, _rr.bottom - _rr.top)
+                        _g = TILE_RECTS[_hv]
+                        if max(abs(_c[i] - _g[i]) for i in range(4)) > 4:
+                            _TILE_USER_TS[_hv] = now
         if not _lbtn:
             for _hv, _r in list(TILE_RECTS.items()):
                 if _hv not in TILE_ORDER or not user32.IsWindow(_hv) or user32.IsIconic(_hv):
@@ -3094,6 +3113,11 @@ def tick():
                     continue
                 _cl, _ct = _rr.left, _rr.top
                 _cr, _cb = _rr.right, _rr.bottom
+                # 刚被用户拖过/正在拖的窗口：以用户摆的位置为准，不拉回格子
+                _recent_user = now - _TILE_USER_TS.get(_hv, 0) < 1.0
+                if _recent_user:
+                    TILE_RECTS[_hv] = (_cl, _ct, _cr - _cl, _cb - _ct)
+                    continue
                 _overflow = (_cl < _r[0] - 10 or _ct < _r[1] - 10 or _cr > _r[0] + _r[2] + 10 or _cb > _r[1] + _r[3] + 10)
                 if (user32.IsZoomed(_hv) or _overflow) and now - _TILE_FIX_T.get(_hv, 0) > 0.5:
                     _TILE_FIX_T[_hv] = now
@@ -4038,14 +4062,9 @@ def on_foreground(hook, event, hwnd, idobj, idchild, thread, t):
         if now < SUPPRESS:
             return
         if TILE_STATE is not None:
-            # 平铺中点了某个平铺窗口 → 放大它（退出平铺）。
-            # 对话窗口（AI 类：WorkBuddy / Antigravity 等）点了不放大：方便直接在平铺的小窗里打字；
-            # 要放大它们点右侧对应卡片即可。其他窗口（资源管理器等）点边缘或任意非对话框区域都会放大。
-            if TILE_STATE == "tile":
-                w = next((z for z in WINS if z["hwnd"] == hwnd), None)
-                if w is not None and not user32.IsIconic(hwnd) and user32.IsWindowVisible(hwnd):
-                    if not is_ai(hwnd):
-                        promote(hwnd)
+            # 平铺态下放大不再由“前台切换/是不是 AI”触发：统一由鼠标点击位置决定
+            # （点输入区→不放大好打字；点窗口其它位置→放大；见 ll_mouse / _apply_tile_queue）。
+            # 这样 Alt+Tab、程序自激活也不会把平铺搞乱。
             return
         if hwnd == MAIN:
             return
@@ -4119,6 +4138,98 @@ def reg_class(name, proc):
 
 _HOOK_LL = None
 _LLHOOK = None
+_KBHOOK = None
+_HOOK_KB = None
+_HOOK_KB_REF = None
+
+
+class KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("vkCode", wt.DWORD), ("scanCode", wt.DWORD), ("flags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_void_p)]
+
+
+INPUT_CLS_HINTS = ("edit", "richedit", "scintilla", "omnibox", "textarea", "inputbox", "searchbox", "consolewindow")
+
+def _is_input_point(hwnd, x, y):
+    """(x,y) 是不是这个窗口里“能打字输入”的位置：
+    ① 光标下的 Win32 控件（含父链 3 层）类名像输入框（Edit / RichEdit / Scintilla / 地址栏等）→ 算；
+    ② Electron 类 AI 窗口（WorkBuddy / Antigravity 等）内部控件在 Win32 里看不到（整块都是渲染画布），
+       用位置兜底：输入框固定在窗口**底部一条**（底部 min(210px, 28% 高) 之内、横向中间一段）→ 算输入区。
+    其余位置（侧边栏、标题栏、窗口边缘、上方聊天内容区…）→ 不算，点击可以放大窗口。"""
+    try:
+        pt = wt.POINT(int(x), int(y))
+        h = user32.WindowFromPoint(pt)
+        cur = h
+        for _ in range(3):
+            if not cur:
+                break
+            cls = _win_class(cur).lower()
+            if any(k in cls for k in INPUT_CLS_HINTS):
+                return True
+            nxt = user32.GetParent(cur) if hasattr(user32, "GetParent") else 0
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+    except Exception:
+        pass
+    try:
+        if is_ai(hwnd):
+            r = wt.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(r)):
+                w, hh = r.right - r.left, r.bottom - r.top
+                band = min(210, int(hh * 0.28))
+                if y >= r.bottom - band and (r.left + int(w * 0.14)) <= x <= (r.right - int(w * 0.08)):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _tile_mouse_up(x, y):
+    """平铺态鼠标左键松开：位移小=点击（点非输入区→放大）；位移大=拖拽结束（保持用户拖到的位置/大小）"""
+    d = _TILE_MOUSE["down"]
+    _TILE_MOUSE["down"] = None
+    if not d or TILE_STATE != "tile":
+        return None
+    dist = abs(x - d["x"]) + abs(y - d["y"])
+    return (d["hwnd"], dist, x, y)
+
+
+def _apply_tile_queue():
+    """主循环里执行平铺态鼠标动作（钩子回调里不做放大/移窗等重活）"""
+    while _TILE_Q:
+        kind, args = _TILE_Q.pop(0)
+        try:
+            if kind != "up" or TILE_STATE != "tile":
+                continue
+            hwnd, dist, x, y = args
+            if not user32.IsWindow(hwnd) or user32.IsIconic(hwnd):
+                continue
+            r = wt.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(r))
+            cur = (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            if dist > 10:
+                # 用户拖拽/缩放过窗口 → 以他现在摆出来的位置尺寸为准，之后守护也按这个保持
+                TILE_RECTS[hwnd] = cur
+                continue
+            # 纯点击：点输入区 → 不放大（点击已正常落到输入框里）；点其它位置 → 放大当前窗口
+            if _is_input_point(hwnd, x, y):
+                continue
+            if hwnd in TILE_ORDER or hwnd in [w["hwnd"] for w in WINS]:
+                promote(hwnd, anim=False)
+        except Exception:
+            log_err()
+
+
+def ll_kb(code, wp, lp):
+    """低层键盘钩子：只记录真实硬件按键（排除 LLKHF_INJECTED 软件模拟），用来判断“人刚动手了没”"""
+    try:
+        if code >= 0 and wp in (0x0100, 0x0104):
+            ks = ctypes.cast(lp, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            if not (ks.flags & 0x10):
+                _HUMAN_INPUT[0] = time.time()
+    except Exception:
+        pass
+    return user32.CallNextHookEx(None, code, wp, lp)
 
 
 def ll_mouse(code, wp, lp):
@@ -4128,6 +4239,24 @@ def ll_mouse(code, wp, lp):
             _ms = ctypes.cast(lp, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
             if not (_ms.flags & 0x01):   # LLMHF_INJECTED：软件模拟的点击不算真人操作
                 _HUMAN_INPUT[0] = time.time()
+    except Exception:
+        pass
+    # 平铺态下的左键交互：按下记位置；松开投给主循环（点击非输入区→放大；拖拽→保持新位置）
+    try:
+        if code >= 0 and wp == 0x0201 and TILE_STATE == "tile":
+            _ms = ctypes.cast(lp, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            _pt = wt.POINT(_ms.pt.x, _ms.pt.y)
+            _h = user32.WindowFromPoint(_pt)
+            _root = user32.GetAncestor(_h, 2) if _h else 0
+            if _root in TILE_ORDER and _root != DOCK:
+                _TILE_MOUSE["down"] = {"x": _ms.pt.x, "y": _ms.pt.y, "hwnd": _root}
+            else:
+                _TILE_MOUSE["down"] = None
+        elif code >= 0 and wp == 0x0202 and _TILE_MOUSE["down"]:
+            _ms = ctypes.cast(lp, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            _r = _tile_mouse_up(_ms.pt.x, _ms.pt.y)
+            if _r is not None:
+                _TILE_Q.append(("up", _r))
     except Exception:
         pass
     try:

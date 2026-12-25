@@ -2635,21 +2635,11 @@ def main_rect():
 
 
 def arrange_all():
-    """一键整理：当前前台窗口放大到主区，其余窗口叠到后面。
-    主窗口固定取“点之前的前台窗口”（其次非 AI 窗口），不再依赖残留的 RESTING 名单，
-    避免菜单关闭时焦点回弹、两次点击放大到不同窗口（看起来像轮流显示）。"""
-    global MAIN
-    if not MAIN or not user32.IsWindow(MAIN) or MAIN in RESTING:
-        tile = _tileable()
-        fg = user32.GetForegroundWindow()
-        cand = next((w for w in tile if w["hwnd"] == fg), None) \
-            or next((w for w in tile if not is_ai(w["hwnd"])), None) \
-            or (tile[0] if tile else None)
-        MAIN = cand["hwnd"] if cand else None
-    if MAIN:
-        promote(MAIN)
+    """一键整理：把此刻桌面上所有开着的普通窗口按实际数量排成网格平铺
+    （3 个开着的就排三栏、2 个就两栏、4 个就 2×2…），不再只放大一个、把其余窗口叠在后面。"""
     if HIDDEN:
         toggle_hidden()
+    tile_layout()
 
 
 # ---------------- 一键平铺（悬浮球三态循环） ----------------
@@ -3161,20 +3151,10 @@ def tick():
     # 平铺态鼠标交互（点击放大 / 拖拽后保持位置尺寸）在主循环执行
     if _TILE_Q:
         _apply_tile_queue()
-    # 平铺态自动重排：只要桌面上的平铺窗口集合变了（关掉/最小化了一个，或者新打开了一个窗口），
-    # 0.35 秒内按“现在的窗口数量”重新平铺一次（2 个就左右两栏、3 个就三栏…），始终保持平铺态、不放大任何窗口。
-    # 防抖：连续变动合并成一次（计时器只在变动消失后触发；变动持续存在时每帧重新顺延）。
+    # 平铺态关掉/最小化一个窗口：剩下的窗口原地不动（位置、大小一律不改，保持原来的排布，方便肌肉记忆）；
+    # 新开的窗口也先不自动塞格子；需要重排时点「一键整理」或「平铺所有窗口」，按当时实际开着的数量统一排。
     if TILE_STATE == "tile":
-        _cur_members = set(w["hwnd"] for w in _tileable())
-        if _cur_members and _cur_members != set(TILE_ORDER):
-            # 变动刚出现时起一个 0.35 秒计时（期间持续不一致不重置计时，到点直接重排解决不一致）
-            if not _TILE_REFLOW_AT[0]:
-                _TILE_REFLOW_AT[0] = now + 0.35
-            elif now >= _TILE_REFLOW_AT[0]:
-                _TILE_REFLOW_AT[0] = 0.0
-                tile_layout()
-        else:
-            _TILE_REFLOW_AT[0] = 0.0
+        _TILE_REFLOW_AT[0] = 0.0
     # 平铺守护：平铺态下，谁的窗口自己最大化 / 放大越界盖住别人格子（Antigravity 这类 Electron 窗口
     # 被 resize 后常自己把最大化状态复原），就拉回它自己的格子。
     # 用户手动拖窗口 / 调大小（左键按着）时不干预；往小里缩也不干预，绝不跟用户手劲对着干。

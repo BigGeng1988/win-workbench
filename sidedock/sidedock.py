@@ -25,6 +25,11 @@ JSONL_GLOB = os.environ.get("SIDEDOCK_JSONL_GLOB", "")
 FONT = r"C:\Windows\Fonts\msyh.ttc"
 FONT_B = r"C:\Windows\Fonts\msyhbd.ttc"
 AI_KEYS = ("workbuddy", "antigravity", "gemini", "aionui", "aioncore", "codex", "claude", "deepseek", "dsh", "chatgpt", "openai", "muse")
+AUTO_STASH_AI_PAGE = True    # True=AI 自己后台打开的文件夹/网页收进九宫格；你亲手点开的永远留在桌面
+HUMAN_OPEN_IDLE_S = 6.0     # 窗口冒出来前 6 秒内你真实按过鼠标键/键盘键（低层钩子记录，不含软件模拟）→ 算你点开的
+_HUMAN_INPUT = [0.0]         # 最近一次真人硬件键鼠输入的时刻（秒；低层钩子维护）
+def _human_idle_s():
+    return time.time() - _HUMAN_INPUT[0] if _HUMAN_INPUT[0] else 999.0
 AUTO_STASH_AI_PAGE = False   # True=AI 打开/后台冒出的文件夹、浏览器自动收进九宫格；False=当普通窗口留在桌面（可参与平铺）
 
 # ---- 台前调度规格（逐项对照 Atrium 源码 stage_paint.cpp / stage_layout.cpp / stage_merge.h / genie_mesh.h）----
@@ -670,9 +675,11 @@ TILE_STATE = None        # 悬浮球平铺三态：None=普通 / "tile"=等大�
 TILE_RECTS = {}          # hwnd -> (x, y, w, h) 平铺/收起时的位置（还原用）
 TILE_ORDER = []          # 平铺/收起的窗口顺序
 TILE_RAW = False         # "min" 是否由普通状态直接收起（还原后回普通状态，而不是回平铺态）
+_TILE_FIX_T = {}         # hwnd -> 上次被“平铺守护”拉回格子的时间（防抖动节流）
 BULK_MIN_UNTIL = 0.0     # 批量最小化期间不播 genie 动画
 LAST_FG = None           # 上一个前台窗口（判断是不是 AI 打开了文件夹）
 AI_FOLDER = {}           # hwnd -> 最近一次被收进卡片的时间（AI 打开的新文件夹窗口，短时间内被 Explorer 再次激活要再收一次）
+_AI_TRACE = []
 AUTO_MAIN_HOLD = False   # 主窗口被任务栏收起时置 True：舞台不自动换主窗口（保持系统原生叠放）
 CLOSE_HOLD = False       # 用户从停靠栏 ✕ 关掉主窗口后置 True：只关这一个，不自动把别的窗口顶到主区（可以连着关几个 ✕）；用户主动点开某个窗口（promote）才解除
 _BALL_TOP_T = [0.0]      # 上次把悬浮球提到最上层的时间
@@ -874,7 +881,7 @@ def refresh_windows():
             try:
                 if (AUTO_STASH_AI_PAGE and not w["small"] and not user32.IsIconic(h) and h not in RESTING and MAIN != h and _is_ai_page(h)):
                     _fg = user32.GetForegroundWindow()
-                    if _fg != h and ((_fg and is_ai(_fg)) or _idle_ms() > 1000):
+                    if _fg != h and _human_idle_s() > HUMAN_OPEN_IDLE_S:   # 只收“你没在动手时自己冒出来”的；你刚按键点鼠标打开的绝对不动
                         w["small"] = True
                         RESTING.add(h)
                         MIN_PENDING.pop(h, None)
@@ -2617,23 +2624,36 @@ def _tileable():
 
 
 def _tile_grid(area, n):
-    """把主区域等分成 n 个等大的格子：列=ceil(sqrt(n))，行=ceil(n/列)，末行不满居中，格间留 6px 缝"""
+    """把主区域排成 n 格，**铺满整个区域、不留大空洞**，行与行之间等高等缝：
+      1 → 整屏；2 → 左右两栏；3 → 三栏并排（不再 2×2 缺一角）；4 → 2×2；
+      5 → 上排 3 格、下排 2 格并**各自拉宽占满整行**（不再两个挤中间、两边空）；6 → 3×2；
+      7 及以上 → 按 ceil(sqrt(n)) 列数排，末行不满的把每格拉宽占满整行。
+    """
     if n <= 0:
         return []
     ax, ay, aw, ah = area
-    cols = int(math.ceil(math.sqrt(n)))
-    rows = int(math.ceil(n / float(cols)))
+    fixed = {1: (1, 1), 2: (2, 1), 3: (3, 1), 4: (2, 2), 5: (3, 2), 6: (3, 2)}
+    if n in fixed:
+        cols, rows = fixed[n]
+    else:
+        cols = int(math.ceil(math.sqrt(n)))
+        rows = int(math.ceil(n / float(cols)))
     m, g = 6, 6
-    cw = max(40, int((aw - 2 * m - (cols - 1) * g) / cols))
     ch = max(40, int((ah - 2 * m - (rows - 1) * g) / rows))
-    y0 = ay + (ah - (rows * ch + (rows - 1) * g)) // 2
+    total_h = rows * ch + (rows - 1) * g
+    y0 = ay + (ah - total_h) // 2
     out = []
-    for i in range(n):
-        r, c = divmod(i, cols)
-        cnt = min(cols, n - r * cols)
-        row_w = cnt * cw + (cnt - 1) * g
-        x0 = ax + (aw - row_w) // 2
-        out.append((x0 + c * (cw + g), y0 + r * (ch + g), cw, ch))
+    i = 0
+    for r in range(rows):
+        cnt = min(cols, n - i)
+        if cnt <= 0:
+            break
+        # 这一行有几格就按几格均分整行宽度（末行不满会自动拉宽，铺满不留白）
+        cw = max(40, int((aw - 2 * m - (cnt - 1) * g) / cnt))
+        x0 = ax + (aw - (cnt * cw + (cnt - 1) * g)) // 2
+        for c in range(cnt):
+            out.append((x0 + c * (cw + g), y0 + r * (ch + g), cw, ch))
+            i += 1
     return out
 
 
@@ -3057,6 +3077,30 @@ def tick():
             _ph = _pw["hwnd"]
             if now > PIN_ALLOW.get(_ph, 0.0) and user32.IsWindow(_ph) and user32.IsWindowVisible(_ph) and not user32.IsIconic(_ph):
                 _stash_pinned_small(_ph)
+    # 平铺守护：平铺态下，谁的窗口自己最大化 / 放大越界盖住别人格子（Antigravity 这类 Electron 窗口
+    # 被 resize 后常自己把最大化状态复原），就拉回它自己的格子。
+    # 用户手动拖窗口 / 调大小（左键按着）时不干预；往小里缩也不干预，绝不跟用户手劲对着干。
+    if TILE_STATE == "tile" and TILE_RECTS:
+        try:
+            _lbtn = bool(user32.GetAsyncKeyState(0x01) & 0x8000)
+        except Exception:
+            _lbtn = False
+        if not _lbtn:
+            for _hv, _r in list(TILE_RECTS.items()):
+                if _hv not in TILE_ORDER or not user32.IsWindow(_hv) or user32.IsIconic(_hv):
+                    continue
+                _rr = wt.RECT()
+                if not user32.GetWindowRect(_hv, ctypes.byref(_rr)):
+                    continue
+                _cl, _ct = _rr.left, _rr.top
+                _cr, _cb = _rr.right, _rr.bottom
+                _overflow = (_cl < _r[0] - 10 or _ct < _r[1] - 10 or _cr > _r[0] + _r[2] + 10 or _cb > _r[1] + _r[3] + 10)
+                if (user32.IsZoomed(_hv) or _overflow) and now - _TILE_FIX_T.get(_hv, 0) > 0.5:
+                    _TILE_FIX_T[_hv] = now
+                    if user32.IsZoomed(_hv):
+                        user32.ShowWindow(_hv, 9)
+                    user32.SetWindowPos(_hv, 0, int(_r[0]), int(_r[1]), int(_r[2]), int(_r[3]), 0x0414)
+                    DIRTY = True
     # 记录各窗口当前矩形，供最小化动画起点使用（钩子是异步的，届时窗口已到 -32000）
     for _w in WINS:
         _hv = _w["hwnd"]
@@ -3779,28 +3823,26 @@ def _is_ai_page(hwnd):
 
 
 def _is_ai_folder(hwnd, prev_fg):
-    """这个刚冒出来的文件夹 / 浏览器窗口是不是 AI 打开的：
-    · 前一个前台窗口是 AI 进程（WorkBuddy / Antigravity / Gemini / AionUI / Codex / DSH…）；或
-    · 最近 1 秒没有任何键鼠输入，它却自己冒出来抢前台（人不可能刚点了它）
-    已经在系统里的窗口（从卡片/任务栏还原的）不算。
-    2026-12-25 起默认关闭：大耕反馈“文件夹被藏起来了、平铺没它”。用户在 AI 对话里点路径打开文件夹，
-    前一个前台窗口当然也是 AI → 这个判定会把人手动打开的文件夹也收走。想恢复自动收纳把 AUTO_STASH_AI_PAGE 改 True。"""
+    """区分「你亲手点开的」和「AI 自己后台打开的」：
+    唯一信号：**这个窗口冒出来之前 6 秒内，你有没有真的按过鼠标键或键盘键**（由低层钩子直接记录硬件事件，
+    忽略 LLMHF_INJECTED 软件模拟输入；不依赖 GetLastInputInfo——实测启动 Chrome 会把那个系统计时清零）。
+      · 6 秒内你刚点过/敲过 → 你打开的（在 WorkBuddy 里点路径也算）→ 普通窗口留在桌面；
+      · 6 秒内你一下都没按，它自己冒出来抢前台 → AI 后台开的 → 收进九宫格，不打扰你。
+    为什么不再看“前一个前台窗口是不是 AI”：你在 WorkBuddy 里点文件夹路径时，前一个前台窗口当然也是 AI。"""
     if not AUTO_STASH_AI_PAGE:
         return False
     try:
         if hwnd in RESTING:
             return False
-        if any(w["hwnd"] == hwnd for w in WINS) and time.time() - ENTER.get(hwnd, 0.0) > 2.0:
-            return False
+        if any(w["hwnd"] == hwnd for w in WINS) and time.time() - ENTER.get(hwnd, 0.0) > 8.0:
+            return False   # 已经在系统里超过 8 秒的老窗口不算“刚冒出来”（冷启动 Chrome 可能要 2~5 秒才抢前台）
         if not _is_ai_page(hwnd):
             return False
-        if prev_fg and is_ai(prev_fg):
-            return True
-        if _idle_ms() > 1000:
-            return True
+        age = _human_idle_s()
+        _AI_TRACE.append((round(time.time(), 2), hwnd, "phys_idle_s", round(age, 2), "stash" if age > HUMAN_OPEN_IDLE_S else "keep"))
+        return age > HUMAN_OPEN_IDLE_S
     except Exception:
-        pass
-    return False
+        return False
 
 
 def _pid_of(hwnd):
@@ -3957,11 +3999,13 @@ def on_foreground(hook, event, hwnd, idobj, idchild, thread, t):
         LAST_FG = hwnd
         now = time.time()
         from_tb = _prev_taskbar(prev) or _cursor_on_taskbar()
-        # AI 打开的文件夹窗口：不进主区、不抢前台，静默收进右侧卡片（停靠栏/平铺状态下也一样处理）
-        # 刚收起 2.5 秒内 Explorer 初始化完常会再激活它一次 → 再收一次；之后用户点卡片/任务栏打开的按普通窗口对待
+        # AI 自己打开的文件夹窗口：不进主区、不抢前台，静默收进九宫格（人刚动手点开的不算，见 _is_ai_folder）
+        # 刚收起 2.5 秒内 Explorer 初始化完常会再激活它一次 → 再收一次；但用户刚点击过（键鼠有动作）就不再收，放它出来
+        if _is_ai_page(hwnd):
+            _AI_TRACE.append((round(time.time(), 2), hwnd, "fg_event", "from_tb=%s" % from_tb, "idle=%s" % _idle_ms()))
         if not from_tb:
             if hwnd in AI_FOLDER:
-                if now - AI_FOLDER[hwnd] < 2.5:
+                if now - AI_FOLDER[hwnd] < 2.5 and _human_idle_s() > HUMAN_OPEN_IDLE_S:
                     AI_FOLDER[hwnd] = now
                     _stash_ai_folder(hwnd)
                     return
@@ -4078,7 +4122,14 @@ _LLHOOK = None
 
 
 def ll_mouse(code, wp, lp):
-    """低层鼠标钩子：分层窗口不激活拿不到 WM_MOUSEWHEEL，光标在卡片条带上时把滚轮转发给停靠窗（循环分页）"""
+    """低层鼠标钩子：① 记录真人硬件按键时刻（判断人刚动手没）② 光标在卡片条带上时把滚轮转发给停靠栏（循环分页）"""
+    try:
+        if code >= 0 and wp in (0x0201, 0x0204, 0x0207, 0x020A):
+            _ms = ctypes.cast(lp, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+            if not (_ms.flags & 0x01):   # LLMHF_INJECTED：软件模拟的点击不算真人操作
+                _HUMAN_INPUT[0] = time.time()
+    except Exception:
+        pass
     try:
         if code >= 0 and wp == 0x020A and DOCK and SHOWN and not HIDDEN and GEO is not None:
             ms = ctypes.cast(lp, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
@@ -4097,7 +4148,7 @@ def ll_mouse(code, wp, lp):
 
 
 def main():
-    global DOCK, BALLW, GENW, _WNDPROC_REF, _WNDPROC_BALL, _WNDPROC_GEN, _HOOK_REF, _HOOK_MIN, _HOOK_LL, _LLHOOK
+    global DOCK, BALLW, GENW, _WNDPROC_REF, _WNDPROC_BALL, _WNDPROC_GEN, _HOOK_REF, _HOOK_MIN, _HOOK_LL, _LLHOOK, _HOOK_KB, _KBHOOK
     global MAIN, SUPPRESS, HIDDEN, GEO, EDGE, SHOWN, REVEAL_START, REVEAL_FROM, DIRTY, LAST_FG
     if "--preview" in sys.argv:
         i = sys.argv.index("--preview")
@@ -4225,6 +4276,8 @@ def main():
     _HOOK_LL = LLHOOKPROC(ll_mouse)
     try:
         _LLHOOK = user32.SetWindowsHookExW(14, _HOOK_LL, None, 0)
+        _HOOK_KB = LLHOOKPROC(ll_kb)
+        _KBHOOK = user32.SetWindowsHookExW(13, _HOOK_KB, None, 0)
     except Exception:
         log_err()
     if MAIN:

@@ -2718,11 +2718,13 @@ def tile_minimize():
     rects = {}
     for w in wins:
         hv = w["hwnd"]
-        r = TILE_RECTS.get(hv)
+        # 一律读“此刻屏幕上真实的矩形”（用户可能拖过位置/调过大小），不再拿平铺时的默认格子尺寸
+        r = None
+        rr = wt.RECT()
+        if user32.GetWindowRect(hv, ctypes.byref(rr)) and (rr.right - rr.left) > 50 and rr.left > -10000:
+            r = (rr.left, rr.top, rr.right - rr.left, rr.bottom - rr.top)
         if r is None:
-            rr = wt.RECT()
-            if user32.GetWindowRect(hv, ctypes.byref(rr)):
-                r = (rr.left, rr.top, rr.right - rr.left, rr.bottom - rr.top)
+            r = TILE_RECTS.get(hv)
         if r is not None:
             rects[hv] = r
         RESTING.add(hv)
@@ -2757,6 +2759,11 @@ def tile_restore():
         MIN_PENDING.pop(hv, None)
         alive.append(hv)
     TILE_ORDER = alive
+    # 按还原后窗口的真实落位回填 TILE_RECTS（有的应用最小尺寸限制会让实际尺寸略大于保存值），守护按新值保持，不回弹
+    for _hv in alive:
+        _rr = wt.RECT()
+        if user32.GetWindowRect(_hv, ctypes.byref(_rr)):
+            TILE_RECTS[_hv] = (_rr.left, _rr.top, _rr.right - _rr.left, _rr.bottom - _rr.top)
     if TILE_RAW:
         tile_reset()
     else:

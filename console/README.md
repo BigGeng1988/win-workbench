@@ -2,6 +2,8 @@
 
 本地 Node 服务（零 npm 依赖，Node 22 原生 `fetch` / `WebSocket`）把多个**独立 Chrome 实例**聚合成一个网页看板。
 
+![中控台总览](../docs/screenshots/console.png)
+
 每个格子 = 一个独立 Chrome 进程：独立 profile、独立调试端口、`--window-position=-32000,-32000` 屏外运行。中控台通过 CDP `Page.startScreencast` 把画面投到格子里，再把鼠标 / 滚轮 / 键盘转发回对应实例。屏幕外的窗口不出现在任务栏、不抢焦点，用户自己的浏览器窗口完全不受影响。
 
 ## 特性

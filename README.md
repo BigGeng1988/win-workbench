@@ -9,6 +9,20 @@
 
 两个组件互相独立，可以单独用，也可以一起用（中控台的屏外 Chrome 窗口不会出现在停靠栏里）。
 
+## 截图
+
+**中控台 · 多格总览**（演示数据，实际可放任意多个格子）
+
+![中控台总览](docs/screenshots/console.png)
+
+**中控台 · 单格放大**（主格 1:1 清晰显示，其余格收在侧边）
+
+![单格放大](docs/screenshots/console-main.png)
+
+**SideDock 停靠栏**（右侧卡片 + 底部九宫格托盘 + 一键「全钉 / 全松」）
+
+<img src="docs/screenshots/sidedock.png" width="260" alt="SideDock 停靠栏">
+
 ---
 
 ## 关于「原创」的实话

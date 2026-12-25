@@ -1,4 +1,4 @@
-// Chrome 六格中控台 · 本地服务（零依赖，Node 22+）
+// Chrome 多格中控台 · 本地服务（零依赖，Node 22+）
 // - 每个启用格子一条 CDP 长连接：Page.startScreencast 收 JPEG 帧 → multipart/x-mixed-replace 推给页面 <img>
 // - 页面点击 / 滚轮 / 键盘 → POST /api/input/:id → Input.dispatchMouseEvent / dispatchKeyEvent / insertText
 // - 页面状态（URL/标题/登录态/灯色/帧率）→ GET /api/status

@@ -2,6 +2,8 @@
 
 Windows 桌面停靠栏：屏幕边缘悬浮球 / 侧边卡片，最小化窗口以「吸入卡片」动画收起，鼠标悬停展开、点击还原。
 
+<img src="../docs/screenshots/sidedock.png" width="260" alt="SideDock 停靠栏">
+
 ## 依赖
 
 - Windows 10 / 11

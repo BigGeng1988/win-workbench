@@ -8,6 +8,7 @@ profiles/
 *.png
 *.jpg
 *.jpeg
+!docs/screenshots/*.png
 
 # 本机配置与运行态（不入库）
 config.json

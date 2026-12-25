@@ -1,4 +1,4 @@
-/* Chrome 六格中控台 · 前端（零依赖） */
+/* Chrome 多格中控台 · 前端（零依赖） */
 (() => {
   const grid = document.getElementById('grid');
   const serverInfo = document.getElementById('serverInfo');

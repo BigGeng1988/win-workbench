@@ -4256,11 +4256,13 @@ INPUT_CLS_HINTS = ("edit", "richedit", "scintilla", "omnibox", "textarea", "inpu
 
 
 def _is_input_point(hwnd, x, y):
-    """(x,y) 是不是这个窗口里“能打字输入”的位置：
-    ① 光标下的 Win32 控件（含父链 3 层）类名像输入框（Edit / RichEdit / Scintilla / 地址栏等）→ 算；
-    ② Electron 类 AI 窗口（WorkBuddy / Antigravity 等）内部控件在 Win32 里看不到（整块都是渲染画布），
-       用位置兜底：输入框固定在窗口**底部一条**（底部 min(210px, 28% 高) 之内、横向中间一段）→ 算输入区。
-    其余位置（侧边栏、标题栏、窗口边缘、上方聊天内容区…）→ 不算，点击可以放大窗口。"""
+    """(x,y) 这个点是不是“点下去不该放大窗口”：
+    ① 光标下的 Win32 控件（含父链 3 层）类名像输入框（Edit / RichEdit / Scintilla / 地址栏等）→ 不放大；
+    ② AI 对话窗口（WorkBuddy / Antigravity 等 Electron 应用）：内部是整块渲染画布，Win32 看不到里面的
+       消息区、模型切换、发送键、按钮……这些全是操作界面，所以**整个内容区点哪都不放大**
+       （多窗口平铺时可以在几个对话窗口之间来回点，不会点一下就变单窗口）；
+       只有点**顶部标题栏一条**（高 36px，右上角按钮区除外）才放大该窗口。
+    其它普通窗口（浏览器、文件夹等）：除输入框外，点哪放大哪。"""
     try:
         pt = wt.POINT(int(x), int(y))
         h = user32.WindowFromPoint(pt)
@@ -4271,7 +4273,7 @@ def _is_input_point(hwnd, x, y):
             cls = _win_class(cur).lower()
             if any(k in cls for k in INPUT_CLS_HINTS):
                 return True
-            nxt = user32.GetParent(cur) if hasattr(user32, "GetParent") else 0
+            nxt = user32.GetParent(cur) if hasattr(cur, "GetParent") else 0
             if not nxt or nxt == cur:
                 break
             cur = nxt
@@ -4281,10 +4283,8 @@ def _is_input_point(hwnd, x, y):
         if is_ai(hwnd):
             r = wt.RECT()
             if user32.GetWindowRect(hwnd, ctypes.byref(r)):
-                w, hh = r.right - r.left, r.bottom - r.top
-                band = min(210, int(hh * 0.28))
-                if y >= r.bottom - band and (r.left + int(w * 0.14)) <= x <= (r.right - int(w * 0.08)):
-                    return True
+                # 只有点顶部标题栏（36px 高）才算“想放大”；内容区随便点（消息/模型/发送键…）一律不放大
+                return y > r.top + 36
     except Exception:
         pass
     return False

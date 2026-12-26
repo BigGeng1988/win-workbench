@@ -680,12 +680,14 @@ TILE_ORDER = []          # 平铺/收起的窗口顺序
 TILE_RAW = False         # "min" 是否由普通状态直接收起（还原后回普通状态，而不是回平铺态）
 TILE_FOCUS = None        # 平铺态“聚焦放大”的大窗 hwnd（None=等大网格；非 None=它大、其余缩成旁边一列小窗）
 _MIN_SAVED_FOCUS = [None]   # 全部暂收露桌面时，记住收起前是不是「1 大 + 小窗列」：是的话悬浮球第二下还原成同样的主次排布
+_FOCUS_MEM = [None]         # 「主工作区」记忆：上一次聚焦大窗的 hwnd（切回等大平铺也留着；它已不在桌面时退回前台窗口）
 _TILE_FIX_T = {}         # hwnd -> 上次被“平铺守护”拉回格子的时间（防抖动节流）
 _TILE_MOUSE = {"down": None}   # 平铺态下的一次鼠标按下记录 {x, y, hwnd}（UP 时判断是点击还是拖拽）
 _TILE_Q = []                  # 钩子投给主循环处理的平铺交互队列
 _TILE_USER_TS = {}             # hwnd -> 用户最近拖动它的时刻（守护据此放行）
 _TILE_DRAGGING = {}            # hwnd -> 最近一次“按着左键期间窗口真的被拖动了”的时刻（只认真拖拽，不把单击后的程序自变当成用户摆位）
 _TILE_LASTCLICK = {"hwnd": None, "x": 0, "y": 0, "t": 0.0}   # 上一次“单击”（非拖拽）的记录，用来识别双击
+_PROBE_BLANK = [None]     # 调试接口 lp=9 的命中测试结果（测试脚本用）
 _ON_DESK_SIG = [None]           # 上一帧各卡片 on_desk 状态（变化即触发重绘）
 _TILE_REFLOW_AT = [0.0]        # 平铺态检测到窗口被关掉/最小化后，计划重排的时刻（0.25s 合并连续关闭）
 BULK_MIN_UNTIL = 0.0     # 批量最小化期间不播 genie 动画
@@ -983,7 +985,8 @@ def _dbg_dump():
                          "rect": (r.left, r.top, r.right - r.left, r.bottom - r.top) if ok else None})
         d = {"now": time.time(), "tile": TILE_STATE, "focus": TILE_FOCUS, "main": MAIN, "suppress_in": round(max(0.0, SUPPRESS - time.time()), 2),
              "resting": sorted(RESTING), "tileable": [w["hwnd"] for w in _tileable()], "tile_rects": TILE_RECTS,
-             "tile_order": TILE_ORDER, "fg": user32.GetForegroundWindow(), "wins": wins, "ai_trace": _AI_TRACE[-120:]}
+             "tile_order": TILE_ORDER, "fg": user32.GetForegroundWindow(), "wins": wins, "ai_trace": _AI_TRACE[-120:],
+             "probe_blank": _PROBE_BLANK[0]}
         json.dump(d, open(os.path.join(BASE, "debug.json"), "w", encoding="utf-8"), ensure_ascii=False)
     except Exception:
         log_err()
@@ -2867,6 +2870,7 @@ def tile_focus(hwnd):
     TILE_ORDER = [w["hwnd"] for w in order]
     TILE_RECTS = {w["hwnd"]: wr for w, wr in zip(order, wrects)}
     TILE_FOCUS = hwnd
+    _FOCUS_MEM[0] = hwnd      # 记住这次的主工作区大窗，供「主工作区」按钮恢复
     _TILE_REFLOW_AT[0] = 0.0
     _TILE_USER_TS.clear()
     _TILE_DRAGGING.clear()
@@ -2876,6 +2880,31 @@ def tile_focus(hwnd):
     AUTO_MAIN_HOLD = False
     DIRTY = True
     return True
+
+
+def main_workspace():
+    """右键菜单「主工作区」：恢复/进入「1 大 + 其余小」的主次工作区。
+    大窗 = 上一次聚焦过的大窗（比如反重力）；还没聚焦过（或那个窗口已关掉）→ 用当前主区窗口，再没有就用排布里第一个窗口。
+    在普通态/收起露桌面态下点它也直接进主次工作区。「一键整理」仍是等大平铺。"""
+    if HIDDEN:
+        toggle_hidden()
+    _prev_main = MAIN
+    if TILE_STATE != "tile":
+        # 普通态或收起露桌面态：先按一键整理把窗口全部放出来摆成等大网格（tile_layout 内部会先还原暂收窗口）
+        if not tile_layout():
+            return False
+    try:
+        refresh_windows()
+    except Exception:
+        pass
+    wins = _tileable()
+    if not wins:
+        return False
+    ids = [w["hwnd"] for w in wins]
+    target = _FOCUS_MEM[0]
+    if target not in ids:
+        target = _prev_main if _prev_main in ids else ids[0]
+    return tile_focus(target)
 
 
 def tile_minimize():
@@ -3282,7 +3311,7 @@ def tick():
     if _TILE_Q:
         _apply_tile_queue()
     # 平铺态关掉/最小化一个窗口：剩下的窗口原地不动（位置、大小一律不改，保持原来的排布，方便肌肉记忆）；
-    # 新开的窗口也先不自动塞格子；需要重排时点「一键整理」或「平铺所有窗口」，按当时实际开着的数量统一排。
+    # 新开的窗口也先不自动塞格子；需要重排时点「一键整理」（等大平铺）或「主工作区」（1 大 + 其余小）。
     if TILE_STATE == "tile":
         _TILE_REFLOW_AT[0] = 0.0
     # 平铺守护：平铺态下，谁的窗口自己最大化 / 放大越界盖住别人格子（Antigravity 这类 Electron 窗口
@@ -3582,7 +3611,7 @@ def popup_menu(hwnd, sx, sy, w=None, sel=None):
         user32.AppendMenuW(sub, 0x8 if EDGE == e else 0, 300 + i, nm)
     user32.AppendMenuW(hm, 0x10, sub, "停靠位置")
     user32.AppendMenuW(hm, 0, 201, "一键整理")
-    user32.AppendMenuW(hm, 0, 204, "平铺所有窗口")
+    user32.AppendMenuW(hm, 0, 204, "主工作区")
     user32.AppendMenuW(hm, 0, 205, "还原窗口" if TILE_STATE == "min" else "全部暂时收起")
     user32.AppendMenuW(hm, 0, 202, "隐藏停靠栏" if not HIDDEN else "显示停靠栏")
     user32.AppendMenuW(hm, 0, 203, "退出")
@@ -3608,9 +3637,7 @@ def popup_menu(hwnd, sx, sy, w=None, sel=None):
     elif cmd == 201:
         arrange_all()
     elif cmd == 204:
-        if HIDDEN:
-            toggle_hidden()
-        tile_layout()   # 收起露桌面状态下也会先把窗口放回来再按数量强制平铺
+        main_workspace()
     elif cmd == 205:
         if TILE_STATE == "min":
             tile_restore()
@@ -3694,6 +3721,13 @@ def dock_proc(hwnd, msg, wp, lp):
                             user32.ShowWindow(_w["hwnd"], 9)
                         sync_geo()
                         DIRTY = True
+                elif lp == 8:   # 仅调试测试用：「主工作区」
+                    main_workspace()
+                elif lp == 9:   # 仅调试测试用：wp 打包 (y<<32)|x，测试 _is_blank_point
+                    _px = int(wp) & 0xFFFFFFFF
+                    _py = (int(wp) >> 32) & 0xFFFFFFFF
+                    _PROBE_BLANK[0] = _is_blank_point(user32.GetForegroundWindow(), _px, _py)
+                    _dbg_dump()
             except Exception:
                 log_err()
             return 0
@@ -3958,7 +3992,7 @@ def ball_proc(hwnd, msg, wp, lp):
             user32.GetCursorPos(ctypes.byref(pt))
             hm = user32.CreatePopupMenu()
             user32.AppendMenuW(hm, 0, 201, "一键整理窗口")
-            user32.AppendMenuW(hm, 0, 204, "平铺所有窗口")
+            user32.AppendMenuW(hm, 0, 204, "主工作区")
             user32.AppendMenuW(hm, 0, 205, "还原窗口" if TILE_STATE == "min" else "全部暂时收起")
             user32.AppendMenuW(hm, 0, 202, "隐藏停靠栏" if not HIDDEN else "显示停靠栏")
             user32.AppendMenuW(hm, 0x800, 0, None)
@@ -3970,9 +4004,7 @@ def ball_proc(hwnd, msg, wp, lp):
             if cmd == 201:
                 arrange_all()
             elif cmd == 204:
-                if HIDDEN:
-                    toggle_hidden()
-                tile_layout()   # 收起露桌面状态下也会先把窗口放回来再按数量强制平铺
+                main_workspace()
             elif cmd == 205:
                 if TILE_STATE == "min":
                     tile_restore()

@@ -4317,14 +4317,10 @@ def _apply_tile_queue():
                 # 用户拖拽/缩放过窗口 → 以他现在摆出来的位置尺寸为准，之后守护也按这个保持
                 TILE_RECTS[hwnd] = cur
                 continue
-            # 右上角按钮区（最小化/最大化/关闭 ✕）→ 绝不放大（否则点 ✕ 会先退出平铺放大再关窗）
-            if x >= r.right - 170 and y <= r.top + 42:
-                continue
-            # 点输入区 → 不放大；点其它位置 → 放大当前窗口
-            if _is_input_point(hwnd, x, y):
-                continue
-            if hwnd in TILE_ORDER or hwnd in [w["hwnd"] for w in WINS]:
-                promote(hwnd, anim=False)
+            # 平铺态下窗口里怎么点都不放大：浏览器点搜索框/切标签/点网页、AI 点消息/切模型/发送键、
+            # 文件夹点文件……都在各自窗口里正常操作，多窗口同时干活不会被打断。
+            # 想放大某个平铺窗口 → 点停靠栏里它的卡片（promote 会退出平铺把它放到主区）。
+            # （只有上面 dist>10 的拖拽/调大小才会更新保留的矩形，其余点击一律原样放行）
         except Exception:
             log_err()
 

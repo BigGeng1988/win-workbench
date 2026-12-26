@@ -2828,15 +2828,23 @@ def tile_restore():
 
 
 def ball_cycle():
-    """悬浮球左键：普通 → 平铺等大 → 全部暂收露桌面 → 原样还原 →（之后在 收起⇄还原 间循环）"""
+    """悬浮球左键：整理态 → 全部暂收露桌面；再点 → 把窗口全放回来并按当前开着的窗口数量强制一键整理
+    （标准网格，丢弃之前手动拖拽/调过的大小和位置），之后一直「收起露桌面 ⇄ 强制整理」循环。"""
     if HIDDEN:
         toggle_hidden()
-    if TILE_STATE is None:
-        tile_layout()
-    elif TILE_STATE == "tile":
+    if TILE_STATE == "tile":
         tile_minimize()
-    else:
-        tile_restore()
+        return
+    if TILE_STATE == "min":
+        # 先把刚才暂收的窗口全部还原出来（不走 tile_restore 的“原样还原”，不保留手动调过的大小）
+        for hv in TILE_ORDER:
+            if user32.IsWindow(hv):
+                if user32.IsIconic(hv):
+                    user32.ShowWindow(hv, 9)
+                RESTING.discard(hv)
+                MIN_PENDING.pop(hv, None)
+        time.sleep(0.08)   # 等个别应用退出最小化状态，再统一按标准格摆位
+    tile_layout()
 
 
 def toggle_small(w):

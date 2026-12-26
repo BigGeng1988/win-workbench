@@ -679,6 +679,7 @@ TILE_RECTS = {}          # hwnd -> (x, y, w, h) 平铺/收起时的位置（还�
 TILE_ORDER = []          # 平铺/收起的窗口顺序
 TILE_RAW = False         # "min" 是否由普通状态直接收起（还原后回普通状态，而不是回平铺态）
 TILE_FOCUS = None        # 平铺态“聚焦放大”的大窗 hwnd（None=等大网格；非 None=它大、其余缩成旁边一列小窗）
+_MIN_SAVED_FOCUS = [None]   # 全部暂收露桌面时，记住收起前是不是「1 大 + 小窗列」：是的话悬浮球第二下还原成同样的主次排布
 _TILE_FIX_T = {}         # hwnd -> 上次被“平铺守护”拉回格子的时间（防抖动节流）
 _TILE_MOUSE = {"down": None}   # 平铺态下的一次鼠标按下记录 {x, y, hwnd}（UP 时判断是点击还是拖拽）
 _TILE_Q = []                  # 钩子投给主循环处理的平铺交互队列
@@ -2744,6 +2745,7 @@ def tile_reset():
     TILE_ORDER = []
     TILE_RECTS = {}
     TILE_FOCUS = None
+    _MIN_SAVED_FOCUS[0] = None
     _TILE_MOUSE["down"] = None
     _TILE_Q.clear()
     _TILE_USER_TS.clear()
@@ -2799,6 +2801,7 @@ def tile_layout():
     TILE_STATE = "tile"
     TILE_RAW = False
     TILE_FOCUS = None          # 等大平铺（取消聚焦放大）
+    _MIN_SAVED_FOCUS[0] = None
     TILE_ORDER = [w["hwnd"] for w in wins]
     TILE_RECTS = {w["hwnd"]: wr for w, wr in zip(wins, wrects)}
     _TILE_REFLOW_AT[0] = 0.0
@@ -2908,6 +2911,7 @@ def tile_minimize():
     TILE_ORDER = [w["hwnd"] for w in wins]
     TILE_STATE = "min"
     TILE_RAW = not was_tile
+    _MIN_SAVED_FOCUS[0] = TILE_FOCUS     # 收起前是聚焦态就记住它的大窗，第二下还原时恢复这个主次排布
     _TILE_DRAGGING.clear()
     MAIN = None
     AUTO_MAIN_HOLD = False
@@ -2949,14 +2953,18 @@ def tile_restore():
 
 
 def ball_cycle():
-    """悬浮球左键：整理态 → 全部暂收露桌面；再点 → 把窗口全放回来并按当前开着的窗口数量强制一键整理
-    （标准网格，丢弃之前手动拖拽/调过的大小和位置），之后一直「收起露桌面 ⇄ 强制整理」循环。"""
+    """悬浮球左键：整理态 → 全部暂收露桌面；再点 → 把窗口放回来并按收起前的形态恢复：
+    收起前是等大平铺 → 恢复等大平铺；收起前是「1 大 + 小窗列」的聚焦态 → 仍恢复成那个窗口大、其余小的主次排布
+    （若收起期间那个大窗被关掉了，则退化成按当前开着的数量等大平铺）。一键整理/右键平铺仍是强制等大平铺。"""
     if HIDDEN:
         toggle_hidden()
     if TILE_STATE == "tile":
         tile_minimize()
         return
-    tile_layout()   # None=直接平铺；"min"=先把暂收窗口全放回来再按当前数量强制平铺（tile_layout 内部处理）
+    _f = _MIN_SAVED_FOCUS[0]
+    ok = tile_layout()   # None=直接平铺；"min"=先把暂收窗口全放回来（tile_layout 内部处理）并清掉 _MIN_SAVED_FOCUS
+    if _f and ok:
+        tile_focus(_f)
 
 
 def toggle_small(w):

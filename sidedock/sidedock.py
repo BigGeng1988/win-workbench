@@ -678,10 +678,12 @@ TILE_STATE = None        # 悬浮球平铺三态：None=普通 / "tile"=等大�
 TILE_RECTS = {}          # hwnd -> (x, y, w, h) 平铺/收起时的位置（还原用）
 TILE_ORDER = []          # 平铺/收起的窗口顺序
 TILE_RAW = False         # "min" 是否由普通状态直接收起（还原后回普通状态，而不是回平铺态）
+TILE_FOCUS = None        # 平铺态“聚焦放大”的大窗 hwnd（None=等大网格；非 None=它大、其余缩成旁边一列小窗）
 _TILE_FIX_T = {}         # hwnd -> 上次被“平铺守护”拉回格子的时间（防抖动节流）
 _TILE_MOUSE = {"down": None}   # 平铺态下的一次鼠标按下记录 {x, y, hwnd}（UP 时判断是点击还是拖拽）
 _TILE_Q = []                  # 钩子投给主循环处理的平铺交互队列
 _TILE_USER_TS = {}             # hwnd -> 用户最近拖动它的时刻（守护据此放行）
+_TILE_LASTCLICK = {"hwnd": None, "x": 0, "y": 0, "t": 0.0}   # 上一次“单击”（非拖拽）的记录，用来识别双击
 _ON_DESK_SIG = [None]           # 上一帧各卡片 on_desk 状态（变化即触发重绘）
 _TILE_REFLOW_AT = [0.0]        # 平铺态检测到窗口被关掉/最小化后，计划重排的时刻（0.25s 合并连续关闭）
 BULK_MIN_UNTIL = 0.0     # 批量最小化期间不播 genie 动画
@@ -977,7 +979,7 @@ def _dbg_dump():
                          "visible": bool(user32.IsWindowVisible(hv)) if ok else False,
                          "iconic": bool(user32.IsIconic(hv)) if ok else False,
                          "rect": (r.left, r.top, r.right - r.left, r.bottom - r.top) if ok else None})
-        d = {"now": time.time(), "tile": TILE_STATE, "main": MAIN, "suppress_in": round(max(0.0, SUPPRESS - time.time()), 2),
+        d = {"now": time.time(), "tile": TILE_STATE, "focus": TILE_FOCUS, "main": MAIN, "suppress_in": round(max(0.0, SUPPRESS - time.time()), 2),
              "resting": sorted(RESTING), "tileable": [w["hwnd"] for w in _tileable()], "tile_rects": TILE_RECTS,
              "tile_order": TILE_ORDER, "fg": user32.GetForegroundWindow(), "wins": wins, "ai_trace": _AI_TRACE[-120:]}
         json.dump(d, open(os.path.join(BASE, "debug.json"), "w", encoding="utf-8"), ensure_ascii=False)
@@ -2709,20 +2711,22 @@ def _tile_grid(area, n):
 
 def tile_reset():
     """退出平铺态（点卡片放大 / 一键整理主窗口 / 还原到普通态时调用）"""
-    global TILE_STATE, TILE_RAW, TILE_ORDER, TILE_RECTS
+    global TILE_STATE, TILE_RAW, TILE_ORDER, TILE_RECTS, TILE_FOCUS
     TILE_STATE = None
     TILE_RAW = False
     TILE_ORDER = []
     TILE_RECTS = {}
+    TILE_FOCUS = None
     _TILE_MOUSE["down"] = None
     _TILE_Q.clear()
     _TILE_USER_TS.clear()
+    _TILE_LASTCLICK["hwnd"] = None
     _TILE_REFLOW_AT[0] = 0.0
 
 
 def tile_layout():
     """第 1 下：把桌面上显示中的窗口全部平铺成等大网格（主区域，不盖停靠栏）"""
-    global TILE_STATE, TILE_RECTS, TILE_ORDER, TILE_RAW, SUPPRESS, DIRTY, MAIN, AUTO_MAIN_HOLD, RING_OFF
+    global TILE_STATE, TILE_RECTS, TILE_ORDER, TILE_RAW, TILE_FOCUS, SUPPRESS, DIRTY, MAIN, AUTO_MAIN_HOLD, RING_OFF
     if GEO is None:
         return False
     if TILE_STATE == "min":
@@ -2763,14 +2767,72 @@ def tile_layout():
             sync_geo()
     TILE_STATE = "tile"
     TILE_RAW = False
+    TILE_FOCUS = None          # 等大平铺（取消聚焦放大）
     TILE_ORDER = [w["hwnd"] for w in wins]
     TILE_RECTS = {w["hwnd"]: (int(r[0]), int(r[1]), int(r[2]), int(r[3])) for w, r in zip(wins, rects)}
     _TILE_REFLOW_AT[0] = 0.0
     _TILE_USER_TS.clear()     # 整理=一律回标准格子，不保留之前手动拖拽/调过的大小和位置
     _TILE_FIX_T.clear()
+    _TILE_LASTCLICK["hwnd"] = None
     MAIN = None
     AUTO_MAIN_HOLD = False
     CARD_SEL.clear()
+    DIRTY = True
+    return True
+
+
+def tile_focus(hwnd):
+    """平铺态下的“聚焦放大”：被双击的窗口变大占主区左侧大部分，其余窗口缩成靠右一列小窗（约 1.5 倍卡片大小）；
+    保持 TILE_STATE=="tile"（不退出平铺）。再双击其它小窗 → 它变大、原来的大窗变回小窗，3~4 个窗口可以快速轮动。
+    再双击大窗空白处 / 一键整理 / 悬浮球第二下 → 回到等大平铺。"""
+    global TILE_FOCUS, TILE_RECTS, TILE_ORDER, SUPPRESS, DIRTY, MAIN, AUTO_MAIN_HOLD
+    if TILE_STATE != "tile" or GEO is None:
+        return False
+    try:
+        refresh_windows()
+    except Exception:
+        pass
+    wins = _tileable()
+    if not wins or not any(w["hwnd"] == hwnd for w in wins):
+        return False
+    order = [w for w in wins if w["hwnd"] == hwnd] + [w for w in wins if w["hwnd"] != hwnd]
+    ax, ay, aw, ah = GEO.main_rect
+    m, g = 6, 8
+    k = len(order) - 1
+    # 小窗：比卡片（176×112）大一点，约 1.55 倍；主区右侧竖排、垂直居中
+    sw = min(300, max(220, int(aw * 0.17)))
+    sh = int(sw * 0.62)
+    if k > 0 and k * sh + (k - 1) * g > ah - 2 * m:
+        sh = max(70, int((ah - 2 * m - (k - 1) * g) / k))
+        sw = min(sw, max(120, int(sh / 0.62)))
+    col_h = k * sh + max(0, k - 1) * g
+    sx = ax + aw - m - sw
+    sy0 = ay + (ah - col_h) // 2
+    rects = []
+    # 大窗：占左侧剩余全部
+    bx, by = ax + m, ay + m
+    bw = max(120, sx - g - bx)
+    bh = max(80, ah - 2 * m)
+    rects.append((bx, by, bw, bh))
+    for i in range(k):
+        rects.append((sx, sy0 + i * (sh + g), sw, sh))
+    SUPPRESS = time.time() + 0.6
+    for w, r in zip(order, rects):
+        hv = w["hwnd"]
+        if user32.IsZoomed(hv) or user32.IsIconic(hv):
+            user32.ShowWindow(hv, 9)
+        user32.SetWindowPos(hv, 0, int(r[0]), int(r[1]), int(r[2]), int(r[3]), 0x0414)
+        RESTING.discard(hv)
+        MIN_PENDING.pop(hv, None)
+    TILE_ORDER = [w["hwnd"] for w in order]
+    TILE_RECTS = {w["hwnd"]: (int(r[0]), int(r[1]), int(r[2]), int(r[3])) for w, r in zip(order, rects)}
+    TILE_FOCUS = hwnd
+    _TILE_REFLOW_AT[0] = 0.0
+    _TILE_USER_TS.clear()
+    _TILE_FIX_T.clear()
+    _TILE_LASTCLICK["hwnd"] = None
+    MAIN = None
+    AUTO_MAIN_HOLD = False
     DIRTY = True
     return True
 
@@ -4290,8 +4352,121 @@ def _is_input_point(hwnd, x, y):
     return False
 
 
+# ---------------- 平铺态「双击空白处放大」：判断双击点落在具体控件还是空白背景上 ----------------
+# 用 Windows 无障碍接口做命中测试（只在双击那一刻调用一次，约 10~40ms，在主循环里跑，不占鼠标钩子）：
+#   · UIA（UI Automation）：WorkBuddy / Chrome / 资源管理器等读得准（文字/按钮/输入框/链接/列表项/图片…）；
+#   · MSAA 兜底：反重力这类 UIA 只给空壳 Document 的窗口，改用 AccessibleObjectFromPoint 看角色。
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort), ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+    def __init__(self, d1, d2, d3, d4):
+        super().__init__(d1, d2, d3, (ctypes.c_ubyte * 8)(*d4))
+
+
+class _VAR(ctypes.Structure):
+    _fields_ = [("vt", ctypes.c_ushort), ("r1", ctypes.c_ushort), ("r2", ctypes.c_ushort), ("r3", ctypes.c_ushort),
+                ("val", ctypes.c_longlong), ("val2", ctypes.c_longlong)]
+
+
+_UIA = [None]
+_UIA_TRIED = [False]
+# UIA 控件类型：这些算“具体内容/可操作控件”（双击不放大）；Document/Pane/Group/Window/TitleBar 等容器算空白（双击放大）
+_UIA_CONTENT_TYPES = set([50000, 50001, 50002, 50003, 50004, 50005, 50006, 50007, 50008, 50009, 50010, 50011, 50012, 50013,
+                          50014, 50015, 50016, 50017, 50018, 50019, 50020, 50021, 50022, 50023, 50024, 50025, 50029, 50031,
+                          50034, 50035, 50036, 50038, 50039, 50040])
+# MSAA 角色（oleacc.h）：这些算“具体控件/文字/按钮/列表项”（双击不放大）；GROUPING/PANE/CLIENT/DOCUMENT 等算空白（双击放大）
+_MSAA_CONTENT_ROLES = set([0x0c, 0x18, 0x1d, 0x1e, 0x22, 0x24, 0x25, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+                           0x30, 0x32, 0x33, 0x34, 0x38, 0x39, 0x3a, 0x3e, 0x3f, 0x40])
+
+
+def _vcall(ptr, idx, restype, argtypes):
+    vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+    fn = ctypes.cast(vt, ctypes.POINTER(ctypes.c_void_p))[idx]
+    return ctypes.CFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(fn)
+
+
+def _uia_hit(x, y):
+    """UIA 命中测试：返回 (控件类型ID 或 None, 控件名)。"""
+    try:
+        if not _UIA_TRIED[0]:
+            _UIA_TRIED[0] = True
+            try:
+                ctypes.windll.ole32.CoInitializeEx(None, 2)
+            except Exception:
+                pass
+            clsid = _GUID(0xff48dba4, 0x60ef, 0x4201, [0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e])
+            iid = _GUID(0x30cbe57d, 0xd9d0, 0x452a, [0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee])
+            p = ctypes.c_void_p()
+            if ctypes.windll.ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(p)) == 0 and p.value:
+                _UIA[0] = p
+        uia = _UIA[0]
+        if not uia:
+            return None, ""
+        el = ctypes.c_void_p()
+        if _vcall(uia, 7, ctypes.c_long, [wt.POINT, ctypes.POINTER(ctypes.c_void_p)])(uia, wt.POINT(int(x), int(y)), ctypes.byref(el)) != 0 or not el.value:
+            return None, ""
+        try:
+            gp = _vcall(el, 10, ctypes.c_long, [ctypes.c_int, ctypes.POINTER(_VAR)])
+            v = _VAR()
+            ct = None
+            if gp(el, 30003, ctypes.byref(v)) == 0 and v.vt == 3:
+                ct = ctypes.c_int(v.val & 0xffffffff).value
+            name = ""
+            v2 = _VAR()
+            if gp(el, 30005, ctypes.byref(v2)) == 0 and v2.vt == 8 and v2.val:
+                try:
+                    name = ctypes.wstring_at(v2.val)
+                finally:
+                    ctypes.windll.oleaut32.SysFreeString(ctypes.c_void_p(v2.val))
+            return ct, name
+        finally:
+            _vcall(el, 2, ctypes.c_ulong, [])(el)
+    except Exception:
+        return None, ""
+
+
+def _msaa_hit(x, y):
+    """MSAA 命中测试兜底：返回角色 ID 或 None。"""
+    try:
+        acc = ctypes.c_void_p()
+        child = _VAR()
+        child.vt = 3
+        child.val = 0
+        if ctypes.windll.oleacc.AccessibleObjectFromPoint(wt.POINT(int(x), int(y)), ctypes.byref(acc), ctypes.byref(child)) != 0 or not acc.value:
+            return None
+        try:
+            vc = _VAR()
+            vc.vt = 3
+            vc.val = 0
+            rr = _VAR()
+            if _vcall(acc, 13, ctypes.c_long, [_VAR, ctypes.POINTER(_VAR)])(acc, vc, ctypes.byref(rr)) == 0 and rr.vt == 3:
+                return ctypes.c_int(rr.val & 0xffffffff).value
+            return None
+        finally:
+            _vcall(acc, 2, ctypes.c_ulong, [])(acc)
+    except Exception:
+        return None
+
+
+def _is_blank_point(hwnd, x, y):
+    """平铺态双击点：落在空白背景/容器上 → True（放大该窗口）；落在文字/按钮/输入框/链接/列表项等具体控件上 → False（不放大）。"""
+    ct, name = _uia_hit(x, y)
+    if ct is not None:
+        if ct in _UIA_CONTENT_TYPES:
+            return False
+        if not name:
+            # UIA 只给了空壳容器（反重力这类）→ 用 MSAA 再看一眼是不是具体控件
+            role = _msaa_hit(x, y)
+            if role is not None and role in _MSAA_CONTENT_ROLES:
+                return False
+        return True
+    role = _msaa_hit(x, y)
+    if role is None:
+        return False       # 两个接口都读不到：宁可不动，也别误触放大
+    return role not in _MSAA_CONTENT_ROLES
+
+
 def _tile_mouse_up(x, y):
-    """平铺态鼠标左键松开：位移小=点击（点非输入区→放大）；位移大=拖拽结束（保持用户拖到的位置/大小）"""
+    """平铺态鼠标左键松开：位移小=点击（交给双击判断）；位移大=拖拽结束（保持用户拖到的位置/大小）"""
     d = _TILE_MOUSE["down"]
     _TILE_MOUSE["down"] = None
     if not d or TILE_STATE != "tile":
@@ -4316,11 +4491,28 @@ def _apply_tile_queue():
             if dist > 10:
                 # 用户拖拽/缩放过窗口 → 以他现在摆出来的位置尺寸为准，之后守护也按这个保持
                 TILE_RECTS[hwnd] = cur
+                _TILE_LASTCLICK["hwnd"] = None      # 拖拽不算单击/双击
                 continue
-            # 平铺态下窗口里怎么点都不放大：浏览器点搜索框/切标签/点网页、AI 点消息/切模型/发送键、
-            # 文件夹点文件……都在各自窗口里正常操作，多窗口同时干活不会被打断。
-            # 想放大某个平铺窗口 → 点停靠栏里它的卡片（promote 会退出平铺把它放到主区）。
-            # （只有上面 dist>10 的拖拽/调大小才会更新保留的矩形，其余点击一律原样放行）
+            # 单击（不拖拽）：一律不放大，正常操作（点消息/切模型/发送键/谷歌搜索/点文件…）。
+            # 只有「双击空白处」才放大这个窗口：同一窗口、0.5 秒内、位置几乎没动 的第二次单击，且该点是空白背景。
+            now = time.time()
+            lc = _TILE_LASTCLICK
+            if (lc.get("hwnd") == hwnd and now - lc.get("t", 0.0) <= 0.5
+                    and abs(x - lc.get("x", 0)) <= 8 and abs(y - lc.get("y", 0)) <= 8):
+                lc["hwnd"] = None
+                if TILE_FOCUS is None:
+                    # 等大平铺：双击空白处 → 这个窗口变大、其余缩成旁边一列小窗（不退出平铺）
+                    if _is_blank_point(hwnd, x, y):
+                        tile_focus(hwnd)
+                elif hwnd == TILE_FOCUS:
+                    # 已经是大窗：再双击它空白处 → 回到等大平铺
+                    if _is_blank_point(hwnd, x, y):
+                        tile_layout()
+                else:
+                    # 双击旁边的小窗（小窗很小，不用找空白）→ 它变大，原大窗变回小窗
+                    tile_focus(hwnd)
+            else:
+                lc.update(hwnd=hwnd, x=x, y=y, t=now)
         except Exception:
             log_err()
 

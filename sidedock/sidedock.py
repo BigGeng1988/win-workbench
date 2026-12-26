@@ -986,7 +986,10 @@ def _dbg_dump():
         d = {"now": time.time(), "tile": TILE_STATE, "focus": TILE_FOCUS, "main": MAIN, "suppress_in": round(max(0.0, SUPPRESS - time.time()), 2),
              "resting": sorted(RESTING), "tileable": [w["hwnd"] for w in _tileable()], "tile_rects": TILE_RECTS,
              "tile_order": TILE_ORDER, "fg": user32.GetForegroundWindow(), "wins": wins, "ai_trace": _AI_TRACE[-120:],
-             "probe_blank": _PROBE_BLANK[0]}
+             "probe_blank": _PROBE_BLANK[0],
+             "guide_open": bool(HELPW and user32.IsWindow(HELPW)),
+             "guide_step": (_GUIDE["i"] if HELPW else -1),
+             "guide_n": len(_GUIDE["steps"])}
         json.dump(d, open(os.path.join(BASE, "debug.json"), "w", encoding="utf-8"), ensure_ascii=False)
     except Exception:
         log_err()
@@ -2444,6 +2447,10 @@ BALL_STATE = {"hover": False, "down": None, "moved": False}
 
 def raise_ball():
     """悬浮球永远压在停靠栏/缩略框/genie 层之上（始终点得到）"""
+    hw = globals().get("HELPW")
+    if hw and user32.IsWindow(hw) and user32.IsWindowVisible(hw):
+        # 新手引导期间让引导遮罩盖在最上面，避免用户点到悬浮球触发收起/平铺
+        return
     if BALLW:
         try:
             user32.SetWindowPos(BALLW, wt.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
@@ -3613,6 +3620,7 @@ def popup_menu(hwnd, sx, sy, w=None, sel=None):
     user32.AppendMenuW(hm, 0, 201, "一键整理")
     user32.AppendMenuW(hm, 0, 204, "主工作区")
     user32.AppendMenuW(hm, 0, 205, "还原窗口" if TILE_STATE == "min" else "全部暂时收起")
+    user32.AppendMenuW(hm, 0, 206, "使用说明（4 步新手引导）")
     user32.AppendMenuW(hm, 0, 202, "隐藏停靠栏" if not HIDDEN else "显示停靠栏")
     user32.AppendMenuW(hm, 0, 203, "退出")
     user32.SetForegroundWindow(hwnd)
@@ -3643,6 +3651,8 @@ def popup_menu(hwnd, sx, sy, w=None, sel=None):
             tile_restore()
         else:
             tile_minimize()
+    elif cmd == 206:
+        show_help()
     elif cmd == 202:
         toggle_hidden()
     elif cmd == 203:
@@ -3728,6 +3738,16 @@ def dock_proc(hwnd, msg, wp, lp):
                     _py = (int(wp) >> 32) & 0xFFFFFFFF
                     _PROBE_BLANK[0] = _is_blank_point(user32.GetForegroundWindow(), _px, _py)
                     _dbg_dump()
+                elif lp == 10:  # 仅调试测试用：打开「使用说明」
+                    show_help()
+                elif lp == 11:  # 仅调试测试用：关闭「使用说明」
+                    close_help()
+                elif lp == 12:  # 仅调试测试用：模拟首次启动（清掉已读标记并重开说明）
+                    STATE.pop("help_seen", None)
+                    close_help()
+                    show_help()
+                    STATE["help_seen"] = True
+                    save_state()
             except Exception:
                 log_err()
             return 0
@@ -3956,6 +3976,242 @@ def dock_proc(hwnd, msg, wp, lp):
     return user32.DefWindowProcW(hwnd, msg, wp, lp)
 
 
+# ---------------- 使用说明：交互式聚光灯引导（首次启动自动播一次，点一下框一块讲一句，共 4 步） ----------------
+HELPW = None
+_WNDPROC_HELP = None
+_GUIDE = {"i": 0, "steps": []}     # 当前引导步骤索引与步骤列表
+
+
+def _guide_steps():
+    """4 步（少于 5 下点完）：① 卡片列 ② 九宫格托盘 ③ 悬浮球 ④ 主工作区（排布规则）。每步给出框选屏幕矩形与文案。"""
+    g = GEO
+    steps = []
+    wx, wy = (g.win_x, g.win_y) if g is not None else (0, 0)
+    # ① 卡片列：取前 2 张卡片的位置（没有卡片则用卡片条区域）
+    try:
+        m = min(2, max(1, len(disp_wins())))
+        r0 = card_rect_local(0)
+        r1 = card_rect_local(m - 1)
+        x0 = wx + min(r0[0], r1[0]); y0 = wy + min(r0[1], r1[1])
+        x1 = wx + max(r0[2], r1[2]); y1 = wy + max(r0[3], r1[3])
+        hole = (x0, y0, x1 - x0, y1 - y0)
+    except Exception:
+        hole = (wx + 20, wy + 80, 200, 280)
+    steps.append({
+        "hole": hole,
+        "title": "这是你的窗口卡片",
+        "lines": ["点一下卡片 → 这个窗口放大；再点 → 收起来", "卡片上的关闭钮 = 关窗口；右键卡片有更多操作"],
+    })
+    # ② 九宫格托盘
+    try:
+        tr = tray_rect()
+        th = tr[3] - tr[1]
+        if th < 44:
+            th = 148   # 收起状态也给展开后的大小示意
+        hole2 = (wx + tr[0], wy + (g.tray_y_exp if g and g.tray_y_exp < tr[1] else tr[1]) - (0 if th == (tr[3] - tr[1]) else 60), tr[2] - tr[0], th)
+        # 直接用展开态位置框（与点开时看到的一致）
+        ty = wy + (g.tray_y_exp if (g and g.tray_y_exp > 0) else tr[1])
+        hole2 = (wx + tr[0], ty, tr[2] - tr[0], 148)
+    except Exception:
+        hole2 = (wx + 30, wy + 700, 180, 140)
+    steps.append({
+        "hole": hole2,
+        "title": "九宫格：不常用的窗口先收这里",
+        "lines": ["把卡片拖进来，或者右键卡片「调小到九宫格」", "点格子里的图标，就把这个窗口叫回桌面"],
+    })
+    # ③ 悬浮球（按真实窗口位置框）
+    hole3 = (BALL_X, BALL_Y, BALL, BALL)
+    try:
+        rr = wt.RECT()
+        if BALLW and user32.GetWindowRect(BALLW, ctypes.byref(rr)) and rr.right - rr.left > 40:
+            hole3 = (rr.left + 6, rr.top + 6, rr.right - rr.left - 12, rr.bottom - rr.top - 12)
+    except Exception:
+        pass
+    steps.append({
+        "hole": hole3,
+        "title": "悬浮球：一键收拾桌面",
+        "lines": ["左键第 1 下：全部收起露出桌面", "左键第 2 下：放回来，并保持刚才的大/小排布", "右键：打开菜单（一键整理 / 主工作区都在这）"],
+    })
+    # ④ 主工作区（大窗口所在的屏幕区域）
+    mr = g.main_rect if g is not None else (8, 6, 1624, 1028)
+    steps.append({
+        "hole": mr,
+        "title": "窗口排布：就记这两个 + 一个手势",
+        "lines": ["右键「一键整理」= 全部窗口等大平铺（按开着的数量）",
+                  "右键「主工作区」= 恢复上次的大窗 + 其余小窗",
+                  "平铺中双击窗口空白处 = 它变大、其他变右边小窗（单击不放大）"],
+    })
+    return steps
+
+
+def render_guide_frame(i):
+    """画第 i 步的全屏图层：其余地方压暗、当前区域挖空发亮，旁边挂气泡卡片。返回 (RGBA 图, x, y)"""
+    S = 2
+    wa = workarea()
+    scr_w = int(user32.GetSystemMetrics(0)); scr_h = int(user32.GetSystemMetrics(1))
+    ox, oy = 0, 0
+    W, H = scr_w, scr_h
+    steps = _GUIDE["steps"]
+    st = steps[max(0, min(len(steps) - 1, i))]
+    hx, hy, hw, hh = st["hole"]
+    M = 8      # 洞比目标四周多一圈呼吸空间
+
+    # 1) 压暗遮罩（L 模式单独画洞，挖空干净）
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rectangle([0, 0, W, H], fill=132)
+    hole_box = [hx - M, hy - M, hx + hw + M, hy + hh + M]
+    # 洞圆角：画圆角矩形填 0
+    ImageDraw.Draw(mask).rounded_rectangle(hole_box, radius=14, fill=0)
+    img = Image.new("RGBA", (W, H), (12, 16, 26, 255))
+    img.putalpha(mask)
+    d = ImageDraw.Draw(img)
+    # 洞的描边（亮蓝边框，画两层出光晕）
+    for k, col in ((6, (47, 111, 237, 70)), (3, (47, 111, 237, 255))):
+        d.rounded_rectangle([hole_box[0] - k, hole_box[1] - k, hole_box[2] + k, hole_box[3] + k],
+                            radius=14 + k, outline=col, width=2 * (k // 2 or 1) + 1)
+    d.rounded_rectangle(hole_box, radius=14, outline=(47, 111, 237, 255), width=3)
+
+    # 2) 气泡卡片
+    lines = st["lines"]
+    CW = 560
+    CH = 56 + 36 + len(lines) * 30 + 58
+    # 位置：优先放在洞的左侧（屏幕左边），放不下就放右侧，再不行放洞的下方/上方
+    bx = hole_box[0] - 26 - CW
+    if bx < 24:
+        bx = hole_box[2] + 26
+    if bx + CW > W - 24:
+        bx = max(24, min(W - CW - 24, (hx + hw // 2) - CW // 2))
+    by = max(24, min(H - CH - 24, hole_box[1] + 20))
+    # 若竖直方向重叠到洞且左右也在洞内，再微调（对第 4 步大洞，放在主区中上部居中）
+    if hole_box[0] < bx < hole_box[2] or (bx < hole_box[2] and bx + CW > hole_box[0]):
+        by = min(max(24, hole_box[1] + 60), H - CH - 24)
+
+    # 在独立小画布上画气泡再贴上去（避免在大图上做复杂 alpha 运算）
+    pad = 14
+    bub = Image.new("RGBA", ((CW + pad * 2), (CH + pad * 2)), (0, 0, 0, 0))
+    bd = ImageDraw.Draw(bub)
+    for k in range(8, 0, -1):
+        bd.rounded_rectangle([pad - k, pad - k + 3, pad + CW + k, pad + CH + k + 3], radius=18 + k, fill=(10, 14, 22, 14))
+    bd.rounded_rectangle([pad, pad, pad + CW, pad + CH], radius=18, fill=(255, 255, 255, 255), outline=(226, 230, 238, 255))
+
+    def btx(x, y, s, size, color, bold=False):
+        bd.text(((pad + x), (pad + y)), s, font=font(size, bold), fill=color)
+
+    # 左上角序号圆
+    bd.ellipse([pad + 22, pad + 20, pad + 52, pad + 50], fill=(47, 111, 237, 255))
+    btx(32, 22, str(i + 1), 17, (255, 255, 255), True)
+    btx(64, 22, st["title"], 21, (24, 28, 38), True)
+    yy = 74
+    for ln in lines:
+        btx(28, yy, ln, 17, (70, 76, 90))
+        yy += 30
+    # 底部进度点 + 提示
+    for k in range(len(steps)):
+        cx = pad + 28 + k * 18
+        col = (47, 111, 237, 255) if k == i else (214, 218, 228, 255)
+        bd.ellipse([cx, pad + CH - 33, cx + 10, pad + CH - 23], fill=col)
+    hint = "点击任意处继续" if i < len(steps) - 1 else "点击任意处开始使用"
+    htxt = "%s（%d/%d）" % (hint, i + 1, len(steps))
+    hf = font(15, False)
+    hb = bd.textbbox((0, 0), htxt, font=hf)
+    bd.text((pad + CW - 24 - (hb[2] - hb[0]), pad + CH - 41), htxt, font=hf, fill=(120, 126, 140))
+    img.alpha_composite(bub, (int(bx - pad), int(by - pad)))
+    return img, ox, oy
+
+
+def guide_render_current():
+    global HELPW
+    if not HELPW:
+        return
+    steps = _GUIDE["steps"]
+    img, x, y = render_guide_frame(_GUIDE["i"])
+    update_layered(HELPW, img, x, y)
+    # 每次换步把当前步重新置前（避免被用户中途点到别的窗口盖住）
+    user32.ShowWindow(HELPW, 4)
+    user32.SetWindowPos(HELPW, wt.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+
+
+def guide_next():
+    """下一步（或结束）"""
+    global HELPW
+    _GUIDE["i"] += 1
+    if _GUIDE["i"] >= len(_GUIDE["steps"]):
+        close_help()
+        return
+    guide_render_current()
+
+
+def help_proc(hwnd, msg, wp, lp):
+    try:
+        if msg == 0x0201:      # 左键任意处：下一步
+            guide_next()
+            return 0
+        if msg == 0x0205 or msg == 0x0204:   # 右键（松开/按下都跳过）
+            close_help()
+            return 0
+        if msg == 0x0100 and wp in (0x1B, 0x0D):   # Esc 跳过 / Enter 下一步
+            if wp == 0x1B:
+                close_help()
+            else:
+                guide_next()
+            return 0
+        if msg == 0x0010:
+            close_help()
+            return 0
+        if msg == 0x0002:      # WM_DESTROY
+            HELPW = None
+            return 0
+    except Exception:
+        log_err()
+    return user32.DefWindowProcW(hwnd, msg, wp, lp)
+
+
+def show_help():
+    """开始交互式引导（已在播放则从头开始）；打开过就不再在下次启动自动弹"""
+    global HELPW, _WNDPROC_HELP
+    try:
+        if not STATE.get("help_seen"):
+            STATE["help_seen"] = True
+            save_state()
+    except Exception:
+        pass
+    close_help()
+    try:
+        if GEO is None:
+            sync_geo(force=True)
+    except Exception:
+        pass
+    _GUIDE["steps"] = _guide_steps()
+    _GUIDE["i"] = 0
+    steps = _GUIDE["steps"]
+    img, x, y = render_guide_frame(0)
+    w, h = img.size
+    if _WNDPROC_HELP is None:
+        _WNDPROC_HELP = WNDPROC(help_proc)
+        reg_class("AtriumHelpWin", _WNDPROC_HELP)
+    hinst = kernel32.GetModuleHandleW(None)
+    # WS_EX_LAYERED | WS_EX_TOPMOST（不要 NOACTIVATE：要收键盘 Esc）
+    HELPW = user32.CreateWindowExW(0x00080008, "AtriumHelpWin", "SideDock 使用说明", 0x80000000,
+                                   x, y, w, h, 0, 0, hinst, 0)
+    if not HELPW:
+        return False
+    update_layered(HELPW, img, x, y)
+    user32.ShowWindow(HELPW, 4)
+    user32.SetWindowPos(HELPW, wt.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002)
+    try:
+        user32.SetForegroundWindow(HELPW)
+    except Exception:
+        pass
+    return True
+
+
+def close_help():
+    global HELPW
+    if HELPW and user32.IsWindow(HELPW):
+        user32.DestroyWindow(HELPW)
+    HELPW = None
+
+
 def ball_proc(hwnd, msg, wp, lp):
     global BALL_X, BALL_Y, DIRTY
     try:
@@ -3994,6 +4250,7 @@ def ball_proc(hwnd, msg, wp, lp):
             user32.AppendMenuW(hm, 0, 201, "一键整理窗口")
             user32.AppendMenuW(hm, 0, 204, "主工作区")
             user32.AppendMenuW(hm, 0, 205, "还原窗口" if TILE_STATE == "min" else "全部暂时收起")
+            user32.AppendMenuW(hm, 0, 206, "使用说明（4 步新手引导）")
             user32.AppendMenuW(hm, 0, 202, "隐藏停靠栏" if not HIDDEN else "显示停靠栏")
             user32.AppendMenuW(hm, 0x800, 0, None)
             user32.AppendMenuW(hm, 0, 203, "退出")
@@ -4010,6 +4267,8 @@ def ball_proc(hwnd, msg, wp, lp):
                     tile_restore()
                 else:
                     tile_minimize()
+            elif cmd == 206:
+                show_help()
             elif cmd == 202:
                 toggle_hidden()
             elif cmd == 203:
@@ -4279,9 +4538,11 @@ def _stash_ai_folder(hwnd):
 def on_foreground(hook, event, hwnd, idobj, idchild, thread, t):
     global SUPPRESS, LAST_FG
     try:
-        if not hwnd or hwnd == DOCK or hwnd == BALLW or hwnd == GENW:
+        if not hwnd or hwnd == DOCK or hwnd == BALLW or hwnd == GENW or (HELPW and hwnd == HELPW):
             return
         cls = _win_class(hwnd)
+        if cls.startswith("Atrium"):
+            return       # 停靠栏自家窗口（含「使用说明」引导遮罩）：不当普通前台窗口处理
         if cls in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
             LAST_FG = hwnd
             return
@@ -4352,7 +4613,7 @@ def on_foreground(hook, event, hwnd, idobj, idchild, thread, t):
 def on_minimize(hook, event, hwnd, idobj, idchild, thread, t):
     global AUTO_MAIN_HOLD
     try:
-        if not hwnd or hwnd == DOCK or hwnd == BALLW or hwnd == GENW:
+        if not hwnd or hwnd == DOCK or hwnd == BALLW or hwnd == GENW or (HELPW and hwnd == HELPW):
             return
         if event == 0x0016:  # MINIMIZESTART（异步入队，处理时窗口可能已缩到 -32000）
             if any(w["hwnd"] == hwnd for w in WINS):
@@ -4787,6 +5048,14 @@ def main():
     show_ball(0)
     user32.ShowWindow(BALLW, 4)
     raise_ball()
+    try:
+        if not STATE.get("help_seen"):
+            # 首次运行：自动弹出「10 秒上手」速查卡，并记住不再自动弹
+            STATE["help_seen"] = True
+            save_state()
+            show_help()
+    except Exception:
+        log_err()
     try:
         sys.setswitchinterval(0.001)   # GIL 切换间隔 5ms → 1ms：后台线程（抓图/轮询）不再让主线程一等等 5ms
     except Exception:

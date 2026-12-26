@@ -2725,12 +2725,27 @@ def tile_layout():
     global TILE_STATE, TILE_RECTS, TILE_ORDER, TILE_RAW, SUPPRESS, DIRTY, MAIN, AUTO_MAIN_HOLD, RING_OFF
     if GEO is None:
         return False
+    if TILE_STATE == "min":
+        # 当前是「全部暂收露桌面」状态：先把暂收的窗口全部还原出来，再按数量强制平铺（丢弃手动调过的大小）
+        SUPPRESS = time.time() + 0.8
+        _restored = False
+        for _hv in TILE_ORDER:
+            if user32.IsWindow(_hv):
+                if user32.IsIconic(_hv):
+                    user32.ShowWindow(_hv, 9)
+                RESTING.discard(_hv)
+                MIN_PENDING.pop(_hv, None)
+                _restored = True
+        if _restored:
+            time.sleep(0.08)   # 等个别应用退出最小化状态，再统一按标准格摆位
     try:
         refresh_windows()       # WINS 平时每 1 秒才刷一次；平铺/重排前必须先刷，否则刚开的新窗口会被漏掉
     except Exception:
         pass
     wins = _tileable()
     if not wins:
+        if TILE_STATE == "min":
+            tile_reset()        # 暂收的窗口全被关掉了：退回普通态，别卡在 min
         return False
     rects = _tile_grid(GEO.main_rect, len(wins))
     SUPPRESS = time.time() + 0.6
@@ -2763,6 +2778,10 @@ def tile_layout():
 def tile_minimize():
     """第 2 下：把当前显示中的窗口全部暂时收起（一次收起、不播 genie），把桌面露出来"""
     global TILE_STATE, TILE_RECTS, TILE_ORDER, TILE_RAW, BULK_MIN_UNTIL, SUPPRESS, MAIN, DIRTY, AUTO_MAIN_HOLD
+    try:
+        refresh_windows()       # 同 tile_layout：先刷新窗口名单，免得刚开的新窗口漏收
+    except Exception:
+        pass
     wins = _tileable()
     if not wins:
         return False
@@ -2835,16 +2854,7 @@ def ball_cycle():
     if TILE_STATE == "tile":
         tile_minimize()
         return
-    if TILE_STATE == "min":
-        # 先把刚才暂收的窗口全部还原出来（不走 tile_restore 的“原样还原”，不保留手动调过的大小）
-        for hv in TILE_ORDER:
-            if user32.IsWindow(hv):
-                if user32.IsIconic(hv):
-                    user32.ShowWindow(hv, 9)
-                RESTING.discard(hv)
-                MIN_PENDING.pop(hv, None)
-        time.sleep(0.08)   # 等个别应用退出最小化状态，再统一按标准格摆位
-    tile_layout()
+    tile_layout()   # None=直接平铺；"min"=先把暂收窗口全放回来再按当前数量强制平铺（tile_layout 内部处理）
 
 
 def toggle_small(w):
@@ -3476,10 +3486,7 @@ def popup_menu(hwnd, sx, sy, w=None, sel=None):
     elif cmd == 204:
         if HIDDEN:
             toggle_hidden()
-        if TILE_STATE == "min":
-            tile_restore()
-        else:
-            tile_layout()
+        tile_layout()   # 收起露桌面状态下也会先把窗口放回来再按数量强制平铺
     elif cmd == 205:
         if TILE_STATE == "min":
             tile_restore()
@@ -3841,10 +3848,7 @@ def ball_proc(hwnd, msg, wp, lp):
             elif cmd == 204:
                 if HIDDEN:
                     toggle_hidden()
-                if TILE_STATE == "min":
-                    tile_restore()
-                else:
-                    tile_layout()
+                tile_layout()   # 收起露桌面状态下也会先把窗口放回来再按数量强制平铺
             elif cmd == 205:
                 if TILE_STATE == "min":
                     tile_restore()

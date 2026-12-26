@@ -683,6 +683,7 @@ _TILE_FIX_T = {}         # hwnd -> 上次被“平铺守护”拉回格子的时
 _TILE_MOUSE = {"down": None}   # 平铺态下的一次鼠标按下记录 {x, y, hwnd}（UP 时判断是点击还是拖拽）
 _TILE_Q = []                  # 钩子投给主循环处理的平铺交互队列
 _TILE_USER_TS = {}             # hwnd -> 用户最近拖动它的时刻（守护据此放行）
+_TILE_DRAGGING = {}            # hwnd -> 最近一次“按着左键期间窗口真的被拖动了”的时刻（只认真拖拽，不把单击后的程序自变当成用户摆位）
 _TILE_LASTCLICK = {"hwnd": None, "x": 0, "y": 0, "t": 0.0}   # 上一次“单击”（非拖拽）的记录，用来识别双击
 _ON_DESK_SIG = [None]           # 上一帧各卡片 on_desk 状态（变化即触发重绘）
 _TILE_REFLOW_AT = [0.0]        # 平铺态检测到窗口被关掉/最小化后，计划重排的时刻（0.25s 合并连续关闭）
@@ -2675,6 +2676,32 @@ def _tileable():
     return out
 
 
+def _win_insets(hv):
+    """窗口的“隐形边框”（DWM 扩展边框）：GetWindowRect 比肉眼看到的窗口多出来的那圈
+    （Win10/11 上常见左/右/下各 7px，而且各应用不一样：Antigravity 有 7px，WorkBuddy 系是 0）。
+    排版一律按“肉眼可见矩形”算，再把各自隐形边框补回去，肉眼看到的缝才真正等宽、上下左右才真正对称。"""
+    try:
+        wr = wt.RECT()
+        if not user32.GetWindowRect(hv, ctypes.byref(wr)):
+            return (0, 0, 0, 0)
+        er = wt.RECT()
+        if ctypes.windll.dwmapi.DwmGetWindowAttribute(hv, 9, ctypes.byref(er), ctypes.sizeof(er)) != 0:
+            return (0, 0, 0, 0)
+        l = max(0, er.left - wr.left); t = max(0, er.top - wr.top)
+        r = max(0, wr.right - er.right); b = max(0, wr.bottom - er.bottom)
+        if l > 40 or t > 40 or r > 40 or b > 40 or er.right - er.left < 60 or er.bottom - er.top < 60:
+            return (0, 0, 0, 0)
+        return (l, t, r, b)
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _winrect_for_visible(hv, vis):
+    """把“肉眼可见矩形 (x, y, w, h)”换算成 SetWindowPos 要填的窗口矩形（补回该窗口自己的隐形边框）"""
+    l, t, r, b = _win_insets(hv)
+    return (int(vis[0]) - l, int(vis[1]) - t, int(vis[2]) + l + r, int(vis[3]) + t + b)
+
+
 def _tile_grid(area, n):
     """把主区域排成 n 格，**铺满整个区域、不留大空洞**，行与行之间等高等缝：
       1 → 整屏；2 → 左右两栏；3 → 三栏并排（不再 2×2 缺一角）；4 → 2×2；
@@ -2720,6 +2747,7 @@ def tile_reset():
     _TILE_MOUSE["down"] = None
     _TILE_Q.clear()
     _TILE_USER_TS.clear()
+    _TILE_DRAGGING.clear()
     _TILE_LASTCLICK["hwnd"] = None
     _TILE_REFLOW_AT[0] = 0.0
 
@@ -2753,11 +2781,14 @@ def tile_layout():
         return False
     rects = _tile_grid(GEO.main_rect, len(wins))
     SUPPRESS = time.time() + 0.6
+    wrects = []
     for w, r in zip(wins, rects):
         hv = w["hwnd"]
         if user32.IsZoomed(hv) or user32.IsIconic(hv):
             user32.ShowWindow(hv, 9)
-        user32.SetWindowPos(hv, 0, int(r[0]), int(r[1]), int(r[2]), int(r[3]), 0x0414)  # SWP_NOSENDCHANGING：绕过应用最小尺寸限制，保证等大
+        wr = _winrect_for_visible(hv, r)      # 按肉眼可见矩形对齐（补回各自隐形边框），四个格子看起来才真等大、对称
+        wrects.append(wr)
+        user32.SetWindowPos(hv, 0, int(wr[0]), int(wr[1]), int(wr[2]), int(wr[3]), 0x0414)  # SWP_NOSENDCHANGING：绕过应用最小尺寸限制，保证等大
         RESTING.discard(hv)       # 平铺=窗口已在桌面上显示，清掉可能残留的“已收起”标记
         MIN_PENDING.pop(hv, None)
         if w["small"]:            # 它在桌面上露着，却还挂着“九宫格待机”的标记 → 归位成大卡片，停靠栏状态和桌面一致
@@ -2769,9 +2800,10 @@ def tile_layout():
     TILE_RAW = False
     TILE_FOCUS = None          # 等大平铺（取消聚焦放大）
     TILE_ORDER = [w["hwnd"] for w in wins]
-    TILE_RECTS = {w["hwnd"]: (int(r[0]), int(r[1]), int(r[2]), int(r[3])) for w, r in zip(wins, rects)}
+    TILE_RECTS = {w["hwnd"]: wr for w, wr in zip(wins, wrects)}
     _TILE_REFLOW_AT[0] = 0.0
     _TILE_USER_TS.clear()     # 整理=一律回标准格子，不保留之前手动拖拽/调过的大小和位置
+    _TILE_DRAGGING.clear()
     _TILE_FIX_T.clear()
     _TILE_LASTCLICK["hwnd"] = None
     MAIN = None
@@ -2797,38 +2829,44 @@ def tile_focus(hwnd):
         return False
     order = [w for w in wins if w["hwnd"] == hwnd] + [w for w in wins if w["hwnd"] != hwnd]
     ax, ay, aw, ah = GEO.main_rect
-    m, g = 6, 8
+    m, g = 6, 6          # 边距、缝宽与等大平铺完全一致：四边对齐、所有缝等宽
     k = len(order) - 1
-    # 小窗：比卡片（176×112）大一点，约 1.55 倍；主区右侧竖排、垂直居中
-    sw = min(300, max(220, int(aw * 0.17)))
-    sh = int(sw * 0.62)
-    if k > 0 and k * sh + (k - 1) * g > ah - 2 * m:
-        sh = max(70, int((ah - 2 * m - (k - 1) * g) / k))
-        sw = min(sw, max(120, int(sh / 0.62)))
-    col_h = k * sh + max(0, k - 1) * g
-    sx = ax + aw - m - sw
-    sy0 = ay + (ah - col_h) // 2
-    rects = []
-    # 大窗：占左侧剩余全部
-    bx, by = ax + m, ay + m
-    bw = max(120, sx - g - bx)
-    bh = max(80, ah - 2 * m)
-    rects.append((bx, by, bw, bh))
-    for i in range(k):
-        rects.append((sx, sy0 + i * (sh + g), sw, sh))
+    inner_w = aw - 2 * m
+    inner_h = ah - 2 * m
+    if k <= 0:
+        rects = [(ax + m, ay + m, inner_w, inner_h)]
+    else:
+        # 大窗占左侧，右侧一列小窗；小窗列宽 = 内宽约 24%（随屏幕自适应），
+        # 其余 k 个小窗在整列里**平分高度**：上沿与大窗齐平、下沿与大窗齐平、右边与主区齐平，缝全部 6px
+        sw = max(140, min(int(round((inner_w - g) * 0.24)), inner_w // 2))
+        big_w = inner_w - sw - g
+        total_h = inner_h - (k - 1) * g
+        base_h = total_h // k
+        rem = total_h - base_h * k          # 整除余下的 1~2px 摊给前几个，高度最多只差 1px，不把余数全堆在最后一个
+        rects = [(ax + m, ay + m, big_w, inner_h)]
+        sx = ax + m + big_w + g
+        y = ay + m
+        for i in range(k):
+            h_i = base_h + (1 if i < rem else 0)
+            rects.append((sx, y, sw, h_i))
+            y += h_i + g
     SUPPRESS = time.time() + 0.6
+    wrects = []
     for w, r in zip(order, rects):
         hv = w["hwnd"]
         if user32.IsZoomed(hv) or user32.IsIconic(hv):
             user32.ShowWindow(hv, 9)
-        user32.SetWindowPos(hv, 0, int(r[0]), int(r[1]), int(r[2]), int(r[3]), 0x0414)
+        wr = _winrect_for_visible(hv, r)      # 同上：按肉眼可见矩形摆位，大窗/小窗四边对齐、所有缝肉眼等宽
+        wrects.append(wr)
+        user32.SetWindowPos(hv, 0, int(wr[0]), int(wr[1]), int(wr[2]), int(wr[3]), 0x0414)
         RESTING.discard(hv)
         MIN_PENDING.pop(hv, None)
     TILE_ORDER = [w["hwnd"] for w in order]
-    TILE_RECTS = {w["hwnd"]: (int(r[0]), int(r[1]), int(r[2]), int(r[3])) for w, r in zip(order, rects)}
+    TILE_RECTS = {w["hwnd"]: wr for w, wr in zip(order, wrects)}
     TILE_FOCUS = hwnd
     _TILE_REFLOW_AT[0] = 0.0
     _TILE_USER_TS.clear()
+    _TILE_DRAGGING.clear()
     _TILE_FIX_T.clear()
     _TILE_LASTCLICK["hwnd"] = None
     MAIN = None
@@ -2870,6 +2908,7 @@ def tile_minimize():
     TILE_ORDER = [w["hwnd"] for w in wins]
     TILE_STATE = "min"
     TILE_RAW = not was_tile
+    _TILE_DRAGGING.clear()
     MAIN = None
     AUTO_MAIN_HOLD = False
     CARD_SEL.clear()
@@ -2904,6 +2943,7 @@ def tile_restore():
         tile_reset()
     else:
         TILE_STATE = "tile"
+    _TILE_DRAGGING.clear()
     DIRTY = True
     return bool(alive)
 
@@ -3246,24 +3286,38 @@ def tick():
         except Exception:
             _lbtn = False
         if _lbtn:
-            # 用户正按着左键：一律不拉回；并刷新用户操作时间戳（松手后 1 秒内把新位置写进 TILE_RECTS）
+            # 用户正按着左键：一律不拉回。只有窗口矩形真的被拖动/缩放了（且不是被系统吸成最大化）才记为“用户在拖拽”，
+            # 松手后由 _apply_tile_queue 把新位置写进 TILE_RECTS。单击（点按钮/文字/消息）不算拖拽——
+            # 否则窗口自己响应单击变大/最大化（比如点到最大化按钮）会被当成用户摆位吸收进 TILE_RECTS，之后守护再也不管它。
             for _hv in list(TILE_RECTS.keys()):
-                if _hv in TILE_ORDER:
-                    _TILE_USER_TS[_hv] = now
+                if _hv not in TILE_ORDER or not user32.IsWindow(_hv) or user32.IsIconic(_hv):
+                    _TILE_DRAGGING.pop(_hv, None)
+                    continue
+                _rr0 = wt.RECT()
+                if not user32.GetWindowRect(_hv, ctypes.byref(_rr0)):
+                    continue
+                _r0 = TILE_RECTS[_hv]
+                if (not user32.IsZoomed(_hv)
+                        and (abs(_rr0.left - _r0[0]) > 2 or abs(_rr0.top - _r0[1]) > 2
+                             or abs((_rr0.right - _rr0.left) - _r0[2]) > 2 or abs((_rr0.bottom - _rr0.top) - _r0[3]) > 2)):
+                    _TILE_DRAGGING[_hv] = now
         if not _lbtn:
             for _hv, _r in list(TILE_RECTS.items()):
                 if _hv not in TILE_ORDER or not user32.IsWindow(_hv) or user32.IsIconic(_hv):
+                    _TILE_DRAGGING.pop(_hv, None)
                     continue
                 _rr = wt.RECT()
                 if not user32.GetWindowRect(_hv, ctypes.byref(_rr)):
                     continue
                 _cl, _ct = _rr.left, _rr.top
                 _cr, _cb = _rr.right, _rr.bottom
-                # 刚被用户拖过/正在拖的窗口：以用户摆的位置为准，不拉回格子
-                _recent_user = _lbtn or (now - _TILE_USER_TS.get(_hv, 0) < 1.0)
-                if _recent_user:
-                    TILE_RECTS[_hv] = (_cl, _ct, _cr - _cl, _cb - _ct)
-                    continue
+                # 用户刚拖过/缩放过这个窗口（松手了，但 UP 事件可能丢）：以他摆出来的位置尺寸为准，落账后不拉回格子
+                if _hv in _TILE_DRAGGING:
+                    _TILE_DRAGGING.pop(_hv, None)
+                    if not user32.IsZoomed(_hv):
+                        TILE_RECTS[_hv] = (_cl, _ct, _cr - _cl, _cb - _ct)
+                        _TILE_USER_TS[_hv] = now
+                        continue
                 _overflow = (_cl < _r[0] - 10 or _ct < _r[1] - 10 or _cr > _r[0] + _r[2] + 10 or _cb > _r[1] + _r[3] + 10)
                 if (user32.IsZoomed(_hv) or _overflow) and now - _TILE_FIX_T.get(_hv, 0) > 0.5:
                     _TILE_FIX_T[_hv] = now
@@ -4488,10 +4542,19 @@ def _apply_tile_queue():
             r = wt.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(r))
             cur = (r.left, r.top, r.right - r.left, r.bottom - r.top)
-            if dist > 10:
+            if dist > 10 or hwnd in _TILE_DRAGGING:
                 # 用户拖拽/缩放过窗口 → 以他现在摆出来的位置尺寸为准，之后守护也按这个保持
-                TILE_RECTS[hwnd] = cur
+                _TILE_DRAGGING.pop(hwnd, None)
                 _TILE_LASTCLICK["hwnd"] = None      # 拖拽不算单击/双击
+                if user32.IsZoomed(hwnd):
+                    # 拖到屏幕边缘被系统吸成最大化：不吸收这个状态，拉回它原来的格子
+                    user32.ShowWindow(hwnd, 9)
+                    _rr0 = TILE_RECTS.get(hwnd)
+                    if _rr0:
+                        user32.SetWindowPos(hwnd, 0, int(_rr0[0]), int(_rr0[1]), int(_rr0[2]), int(_rr0[3]), 0x0414)
+                    continue
+                TILE_RECTS[hwnd] = cur
+                _TILE_USER_TS[hwnd] = time.time()
                 continue
             # 单击（不拖拽）：一律不放大，正常操作（点消息/切模型/发送键/谷歌搜索/点文件…）。
             # 只有「双击空白处」才放大这个窗口：同一窗口、0.5 秒内、位置几乎没动 的第二次单击，且该点是空白背景。

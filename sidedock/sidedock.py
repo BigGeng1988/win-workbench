@@ -16,7 +16,11 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 _PYLIBS = os.environ.get("SIDEDOCK_PYLIBS")
 if _PYLIBS:
     sys.path.insert(0, _PYLIBS)
-from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageFilter
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageChops, ImageFilter
+except ImportError:
+    ctypes.windll.user32.MessageBoxW(None, "SideDock 需要 Pillow 图像库才能运行。\n请先打开命令行运行：pip install pillow\n装好后重新双击启动即可。", "SideDock 缺少 Pillow", 0x10)
+    raise SystemExit(1)
 
 STATE_FILE = os.path.join(BASE, "state.json")
 LOGO_FILE = os.path.join(BASE, "logo64.png")
@@ -2983,6 +2987,11 @@ def tile_restore():
         tile_reset()
     else:
         TILE_STATE = "tile"
+        # 收起前若是「1 大 + 小窗列」聚焦态，右键「还原窗口」把窗口摆回原位后，聚焦标记也要一起还原，
+        # 否则屏幕上是大窗但 TILE_FOCUS 为空，下次双击大窗会被当成“非聚焦态大窗”走空白判定
+        _f = _MIN_SAVED_FOCUS[0]
+        TILE_FOCUS = _f if (_f in alive) else None
+    _MIN_SAVED_FOCUS[0] = None
     _TILE_DRAGGING.clear()
     DIRTY = True
     return bool(alive)

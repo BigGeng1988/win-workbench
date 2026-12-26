@@ -3359,6 +3359,11 @@ def tick():
                 if _hv not in TILE_ORDER or not user32.IsWindow(_hv) or user32.IsIconic(_hv):
                     _TILE_DRAGGING.pop(_hv, None)
                     continue
+                if user32.IsZoomed(_hv):
+                    # 最大化是系统基础功能：点最大化按钮、Win+↑、拖到屏幕顶最大化都原生保留，绝不拉回格子。
+                    # 注意不更新 TILE_RECTS（仍存它原来的平铺格子），这样点「还原」按钮 Windows 会自动落回原格。
+                    _TILE_DRAGGING.pop(_hv, None)
+                    continue
                 _rr = wt.RECT()
                 if not user32.GetWindowRect(_hv, ctypes.byref(_rr)):
                     continue
@@ -3372,10 +3377,8 @@ def tick():
                         _TILE_USER_TS[_hv] = now
                         continue
                 _overflow = (_cl < _r[0] - 10 or _ct < _r[1] - 10 or _cr > _r[0] + _r[2] + 10 or _cb > _r[1] + _r[3] + 10)
-                if (user32.IsZoomed(_hv) or _overflow) and now - _TILE_FIX_T.get(_hv, 0) > 0.5:
+                if _overflow and now - _TILE_FIX_T.get(_hv, 0) > 0.5:
                     _TILE_FIX_T[_hv] = now
-                    if user32.IsZoomed(_hv):
-                        user32.ShowWindow(_hv, 9)
                     user32.SetWindowPos(_hv, 0, int(_r[0]), int(_r[1]), int(_r[2]), int(_r[3]), 0x0414)
                     DIRTY = True
     # 记录各窗口当前矩形，供最小化动画起点使用（钩子是异步的，届时窗口已到 -32000）
@@ -3388,6 +3391,8 @@ def tick():
         if _r.right - _r.left > 100 and _r.bottom - _r.top > 80 and _r.left > -10000:
             NORMAL_RECT[_hv] = (_r.left, _r.top, _r.right - _r.left, _r.bottom - _r.top)
     # 最小化待处理 -> 启动 genie 飞入（多个一起收时排队：前一个飞完再飞下一个）
+    if TILE_STATE == "tile" and MIN_PENDING:
+        MIN_PENDING.clear()
     for hv, (rect, t0) in list(MIN_PENDING.items()):
         if user32.IsIconic(hv):
             if hv in CAPTURING and now - t0 < 0.22:
@@ -4626,6 +4631,11 @@ def on_minimize(hook, event, hwnd, idobj, idchild, thread, t):
             return
         if event == 0x0016:  # MINIMIZESTART（异步入队，处理时窗口可能已缩到 -32000）
             if any(w["hwnd"] == hwnd for w in WINS):
+                if TILE_STATE == "tile":
+                    # 平铺/聚焦态下点窗口最小化按钮 / Win+M / 任务栏：一律走系统原生最小化（缩到任务栏），
+                    # 不吸进卡片、不播 genie、不改 small、不动其余窗口的位置。想还原从任务栏点回来自动落回原格。
+                    MIN_PENDING.pop(hwnd, None)
+                    return
                 if time.time() < BULK_MIN_UNTIL:
                     # 批量暂收（悬浮球收起全部）：直接收起，不播 genie 动画、不抓图
                     RESTING.add(hwnd)
@@ -4857,11 +4867,8 @@ def _apply_tile_queue():
                 _TILE_DRAGGING.pop(hwnd, None)
                 _TILE_LASTCLICK["hwnd"] = None      # 拖拽不算单击/双击
                 if user32.IsZoomed(hwnd):
-                    # 拖到屏幕边缘被系统吸成最大化：不吸收这个状态，拉回它原来的格子
-                    user32.ShowWindow(hwnd, 9)
-                    _rr0 = TILE_RECTS.get(hwnd)
-                    if _rr0:
-                        user32.SetWindowPos(hwnd, 0, int(_rr0[0]), int(_rr0[1]), int(_rr0[2]), int(_rr0[3]), 0x0414)
+                    # 拖到屏幕顶被系统吸成最大化：同样属于原生最大化，保持最大化、不拉回格子
+                    _TILE_DRAGGING.pop(hwnd, None)
                     continue
                 TILE_RECTS[hwnd] = cur
                 _TILE_USER_TS[hwnd] = time.time()

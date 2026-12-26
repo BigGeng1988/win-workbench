@@ -140,6 +140,9 @@ python sidedock/run_dock.py      # 或直接 python sidedock/sidedock.py
     - 引导窗口类名 `AtriumHelpWin`（`Atrium` 前缀保证不被 `enum_candidates` 收进卡片列表），`on_foreground` 显式忽略 `Atrium*` 类名窗口；引导期间 `raise_ball` 直接返回，防止悬浮球盖住引导遮罩被误点。
     - 改文案只改 `_guide_steps()`；框选位置分别来自 `card_rect_local`（卡片）、`tray_rect`（托盘）、`GetWindowRect(BALLW)`（球）、`GEO.main_rect`（主区）。
 
+13. **原生三按钮不可覆盖（用户明确要求）**：平铺/聚焦态下，窗口自己的最小化、最大化/还原、关闭（叉）必须保持系统原生行为——最小化进任务栏（不吸进卡片/九宫格、不播 genie、其余窗口不动）；最大化保持最大化（守护绝不拉回格子，保留 `TILE_RECTS` 原格子坐标供还原按钮自动落回原位）；关闭直接关窗（其余窗口不动）。点「一键整理」「主工作区」仍是显式重排指令，会把最大化窗口收回重排。除非用户明确要求，禁止改回去。
+
+
 ## 6. 常见坑与工程约定
 
 - **纯 ctypes，无第三方依赖**：除 Pillow 外不要引入 pywin32 / comtypes 等新依赖；COM 调用（UIA）用现成 `_GUID`/`_VAR`/`_vcall` 手写 vtable 索引的写法（`_uia_hit` 可参考）。低层钩子回调里只做 O(1) 记录 + 入队，重活（移窗、UIA、布局）全部交给 `tick` 主循环通过 `_TILE_Q` 消费。

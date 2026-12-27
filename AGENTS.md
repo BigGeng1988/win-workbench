@@ -20,6 +20,7 @@
 
 - `run_dock.py` — **启动器（推荐入口）**：`pythonw.exe -S run_dock.py` 或 `python sidedock/run_dock.py`。
   用 `-S` 跳过 site 初始化加速启动；先只 `FindWindowW("AtriumSideDock")` 检查已有实例，有则发 `0x8001` 唤回并秒退（热启动几十毫秒），没有再 `import sidedock; sidedock.main()`。
+- `start-sidedock.bat` — Windows 一键启动（给不敲命令的用户）：找 `py -3`/`python` → 缺 Pillow 自动 `pip install pillow` → `pythonw` 启动 `run_dock.py`；`requirements.txt` 只有 `pillow>=9.0`。
 - `sidedock.py` — 全部逻辑都在这一个文件（约 5000 行）。单文件是刻意设计：无包管理、拷走即用、AI 改起来不用跨文件追引用。**不要擅自拆成多文件包**，除非用户明确要求。
 
 `logo64.png`（如有）是悬浮球图标；发布版中路径 `LOGO_FILE` 指向它。
@@ -29,6 +30,7 @@
 - `server.mjs` — 本地 HTTP 服务（默认 `127.0.0.1:8788`）：每格一条 CDP 长连接收 `Page.startScreencast` JPEG 帧，以 multipart 流推给浏览器 `<img>`；接收键鼠事件转发 CDP。
   - 主要路由：`GET /api/status`、`GET /stream-all`、`GET /stream/:id`、`POST /api/input/:id`（键鼠输入）、`GET/POST /api/cell/:id/(page|eval)`、`POST /api/cell/:id/(launch|close|flag|viewport|pin|nav|fit)`、`POST /api/tier`。
 - `start.mjs` — 命令行启动器：`node start.mjs up|ensure|down|status`（`up` 拉起格子 Chrome 并前台启动服务）。
+- `start-console.bat` — Windows 一键启动：查 `node` → 缺 `config.json` 时跑 `init-config.mjs` → `node start.mjs up`。`init-config.mjs` 从 `config.example.json` 生成 `config.json`（不覆盖已有；`profileRoot` 默认仓库旁 `profiles/`；`chromePath` 按 `CHROME_PATH` 与常见安装路径自动探测）。
 - `svc.mjs` — 服务常驻入口（分离进程用，stdout/异常写 `server.log`）；`boot.mjs` — 开机自启/静默拉起包装器（`--detach`、`--noshow`）。
 - `lib/cdp.mjs` — 极简 CDP WebSocket 客户端；`lib/chrome.mjs` — 格子 Chrome 的启动/检测/关闭与配置加载（`loadConfig`、`ensureCell`、`closeCell`、`cellInfo`、`isAlive`）。
 - `public/index.html`、`public/app.js`、`public/style.css` — 中控台前端；`public/selftest.html` — 自检页面。

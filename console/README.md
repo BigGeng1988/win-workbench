@@ -19,9 +19,17 @@
 
 ## 快速开始
 
+### 一键启动（推荐）
+
+双击 **`start-console.bat`**：检查 Node → 首次自动运行 `init-config.mjs` 生成 `config.json`（自动探测 Chrome 路径，profile 目录放到仓库旁 `profiles/`）→ 执行 `node start.mjs up`。就绪后浏览器打开 `http://127.0.0.1:8788/`。
+
+> 生成的 `config.json` 里格子名称/起始页是示例值（example.com 等），按需编辑后重新启动即可。
+
+### 命令行
+
 ```bash
 cd console
-cp config.example.json config.json
+cp config.example.json config.json    # 或 node init-config.mjs 自动生成
 # 编辑 config.json：chromePath、profileRoot、cells[].name / port / startUrl / profileDir
 node start.mjs up        # 拉起常驻格子 + 启动服务 127.0.0.1:8788
 ```

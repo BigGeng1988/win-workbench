@@ -4,11 +4,17 @@ Windows 桌面停靠栏：屏幕边缘悬浮球 / 侧边卡片，最小化窗口
 
 <img src="../docs/screenshots/sidedock.png" width="260" alt="SideDock 停靠栏">
 
+## 一键启动（推荐）
+
+双击 **`start-sidedock.bat`**：自动找 Python → 缺 Pillow 自动 `pip install pillow` → 用 `pythonw` 无黑窗启动（已在运行会唤回旧实例后秒退）。没装 Python 时窗口会停住并提示去 python.org 安装（勾选 Add to PATH）。
+
+> `.bat` 是纯文本，可用记事本打开核对；Windows 若弹 SmartScreen，点「更多信息 → 仍要运行」。
+
 ## 依赖
 
 - Windows 10 / 11
 - Python 3.10+
-- Pillow：`pip install pillow`（如已装在自定义目录，设环境变量 `SIDEDOCK_PYLIBS` 指向该目录）
+- Pillow：`pip install pillow` 或 `pip install -r requirements.txt`（如已装在自定义目录，设环境变量 `SIDEDOCK_PYLIBS` 指向该目录）
 - 字体：默认读取 `C:\Windows\Fonts\msyh.ttc`（微软雅黑），非中文系统可改文件顶部 `FONT` / `FONT_B`
 
 ## 运行
